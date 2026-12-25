@@ -1261,21 +1261,56 @@ static int foldMain(int argc, char** argv) {
     // need not wait for each other)
     auto orderOut = std::make_shared<std::promise<std::vector<size_t>>>();
     const std::shared_future<std::vector<size_t>> atomOrder = orderOut->get_future().share();
+#if LF_CONF_DEFER
+    static LF_TLS std::vector<ConfDeferred> confSlots;
+    static LF_TLS float* pinBeta = nullptr;
+    static LF_TLS size_t pinBetaCap = 0;
+    static LF_TLS bool confDeferHooked = false;
+    if (!confDeferHooked) {
+      FORGET_HOOKS.push_back([] {
+        for (auto& sl : confSlots) {
+          if (sl.pin) { CK(cudaFreeHost(sl.pin)); sl.pin = nullptr; sl.cap = 0; }
+          if (sl.ev) { CK(cudaEventDestroy(sl.ev)); sl.ev = nullptr; }
+        }
+        confSlots.clear();
+        if (pinBeta) { CK(cudaFreeHost(pinBeta)); pinBeta = nullptr; pinBetaCap = 0; }
+      });
+      confDeferHooked = true;
+    }
+    if (confSlots.size() < cn) confSlots.resize(cn);
+    const size_t betaFloats = cn * (size_t)nD * 3;
+    if (pinBetaCap < betaFloats) {
+      if (pinBeta) CK(cudaFreeHost(pinBeta));
+      CK(cudaMallocHost(reinterpret_cast<void**>(&pinBeta), betaFloats * sizeof(float)));
+      pinBetaCap = betaFloats;
+    }
+    ConfDeferred* lastDeferSlot = nullptr;
+    int deferDev = 0;
+    CK(cudaGetDevice(&deferDev));
+    const bool deferBudgetOk = cn > 1 && t.n >= 300 && cn * (size_t)t.n * t.n * 12 <= (size_t)256 << 20;
+    auto confStart = clock();
+#endif
     CONF_REUSE = true; CONF_HELD = false;      // (the samples' heads share their target_feat projections: confidence.cuh)
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
       std::vector<float> xk(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
       auto s1 = clock();
       // pseudo-beta off the structure, then the confidence head
-      std::vector<float> beta((size_t)nD * 3);
       // (rf3's head too: its distance embedding reads atomworks' representative atom - CB, CA for glycine, C4/C2 for a
       // nucleotide - which is this pseudo-beta; it read CA here, pae 0.11 / pde 0.16 off stock RF3 on a plain protein,
       // sokrypton/alphafold3 cc727dd. confidenceCaDgram keeps rf3's own binning)
+#if LF_CONF_DEFER
+      float* beta = pinBeta + (size_t)k * nD * 3;
+#else
+      std::vector<float> betaBuf((size_t)nD * 3);
+      float* beta = betaBuf.data();
+#endif
       for (int r = 0; r < nD; ++r) for (int a = 0; a < 3; ++a)
         beta[r * 3 + a] = pbMask[r] ? xk[(size_t)pbIdx[r] * 3 + a] : 0.f;
-      float* dBeta = scratch<float>("conf.beta", beta.size());
-      CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+      float* dBeta = scratch<float>("conf.beta", (size_t)nD * 3);
+      CK(cudaMemcpyAsync(dBeta, beta, (size_t)nD * 3 * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       ConfidenceOut ck;
+      ConfDeferred* slot = nullptr;
       if (structural) {
         // OpenDDE's head on the RESIDUES (native OpenDDE v1's pair_output_space "residue": select_pair_output_branch hands
         // the confidence head the trunk's residue single and pair from before the structural expansion, the residue
@@ -1343,6 +1378,11 @@ static int foldMain(int argc, char** argv) {
         bool last = c0 + k + 1 == runs.size();
         const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
         const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
+#if LF_CONF_DEFER
+        const bool wantDefer = deferBudgetOk && !shortHere && !M.flag("trunk.dialect.chaiConfidence");
+        struct ConfDeferGuard { ~ConfDeferGuard() { CONF_DEFER = nullptr; } } deferGuard;
+        if (wantDefer) { confSlots[k].armed = false; CONF_DEFER = &confSlots[k]; }
+#endif
         ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere && !affinityPass,
                             [&] {     // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
                                       // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
@@ -1350,15 +1390,22 @@ static int foldMain(int argc, char** argv) {
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
                             }, /*needPde=*/false);     // (its PDE is read by no output file and no ranking: not made)
+#if LF_CONF_DEFER
+        if (wantDefer && confSlots[k].armed) slot = &confSlots[k];
+#endif
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
         if (shortHere) releaseScratch({ "conf.pair" });
         // (and its heads' row chunks, over 1 GB: the next sample's blocks take the whole forms that fitted without them)
         if (shortHere) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
-        releaseConcatCopies(); memReport("confidence");
+        if (!slot) { releaseConcatCopies(); memReport("confidence"); }
         }
       }
+#if LF_CONF_DEFER
+      if (slot) lastDeferSlot = slot;
+      else
+#endif
       confMs += ms(s1, clock());
       auto d = std::make_unique<SampleDone>();
       d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;
@@ -1368,12 +1415,32 @@ static int foldMain(int argc, char** argv) {
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
+#if LF_CONF_DEFER
+      const int wDev = deferDev;
+#else
+      const int wDev = 0;
+#endif
+      hostWork.push_back(std::async(std::launch::async, [dp, slot, wDev, many, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
                                                          kOrder = std::move(kOrder), atomOrder,
                                                          scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
         try {
           chainNames() = ids;  // The writer thread has its own chain labels.
+          std::future<void> structure;
+          if (slot) {
+            CK(cudaSetDevice(wDev));
+            confidenceFinishPlddt(*slot, dp->ck);
+            if (many) {
+              structure = std::async(std::launch::async, [dp, &ids, myOrder = std::move(kOrder)]() mutable {
+                try {
+                  chainNames() = ids;
+                  auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+                  if (myOrder) myOrder->set_value(std::move(order));
+                } catch (...) { if (myOrder) myOrder->set_exception(std::current_exception()); throw; }
+              });
+            }
+            confidenceFinishPairs(*slot, dp->ck);
+          }
           // (the PAE's text beside the structure's file)
           std::future<std::vector<std::string>> paeText;
           if (many && dp->path != "/dev/null")
@@ -1382,13 +1449,15 @@ static int foldMain(int argc, char** argv) {
           dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
           dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
           if (!many) return;
-          std::future<void> structure = std::async(std::launch::async, [dp, &ids, myOrder = std::move(kOrder)]() mutable {
-            try {
-              chainNames() = ids;
-              auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-              if (myOrder) myOrder->set_value(std::move(order));
-            } catch (...) { if (myOrder) myOrder->set_exception(std::current_exception()); throw; }
-          });
+          if (!slot) {
+            structure = std::async(std::launch::async, [dp, &ids, myOrder = std::move(kOrder)]() mutable {
+              try {
+                chainNames() = ids;
+                auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+                if (myOrder) myOrder->set_value(std::move(order));
+              } catch (...) { if (myOrder) myOrder->set_exception(std::current_exception()); throw; }
+            });
+          }
           if (dp->path != "/dev/null")
             writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
                              dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
@@ -1397,6 +1466,13 @@ static int foldMain(int argc, char** argv) {
         } catch (...) { if (kOrder) kOrder->set_exception(std::current_exception()); throw; }
       }));
     }
+#if LF_CONF_DEFER
+    if (lastDeferSlot) {
+      CK(cudaEventSynchronize(lastDeferSlot->ev));
+      confMs += ms(confStart, clock());
+      releaseConcatCopies(); memReport("confidence");
+    }
+#endif
     CONF_REUSE = false; CONF_HELD = false;
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }

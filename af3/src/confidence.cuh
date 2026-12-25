@@ -692,15 +692,18 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
                          const float* hostSeq = nullptr) {
   confidenceTm(out, term.data(), std::move(chain), seqMask, n, hostSeq);
 }
-// (opus-55-opt-h100) deferred results: with CONF_DEFER set, confidenceHead queues its results' copies into this slot's
+// deferred results: with CONF_DEFER set, confidenceHead queues its results' copies into this slot's
 // pinned memory and returns at once; confidenceFinish waits for them and does the host part. af3.cu queues the next
 // sample's head before it finishes this one, so the host's scoring of a sample runs beside the next one's GPU work
-// (12 ms of a 32 ms five-sample head was the card idle between samples). AF3_CONF_DEFER=0: off
+// (12 ms of a 32 ms five-sample head was the card idle between samples). Compile-time disable: -DLF_CONF_DEFER=0.
+#ifndef LF_CONF_DEFER
+#define LF_CONF_DEFER 1
+#endif
 struct ConfDeferred {
   float* pin = nullptr; size_t cap = 0; cudaEvent_t ev = nullptr;
   size_t pairs = 0, plddtN = 0; int n = 0, dense = 0; const float* seqMask = nullptr;
   std::vector<float> seqBuf; const float* hostSeq = nullptr;
-  bool hasPde = true;
+  bool hasPde = true, armed = false;
 };
 inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
 inline LF_TLS const float* CONF_PLDDT_DEV = nullptr;
@@ -1111,15 +1114,16 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     const size_t nMat = needPde ? 4 : 3;
     const size_t pd = (size_t)n * std::min(dense, 24), need = nMat * pairs + pd;
     if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
-    if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
+    if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming | cudaEventBlockingSync));
     CK(cudaMemcpyAsync(d.pin, tmTerm, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
     CK(cudaMemcpyAsync(d.pin + pairs, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
     CK(cudaMemcpyAsync(d.pin + 2 * pairs, pae, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
     if (needPde) CK(cudaMemcpyAsync(d.pin + 3 * pairs, pde, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
     CK(cudaMemcpyAsync(d.pin + nMat * pairs, CONF_PLDDT_DEV, pd * 4, cudaMemcpyDeviceToHost, STREAM));
     CK(cudaEventRecord(d.ev, STREAM));
-    d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = seqMask; d.hasPde = needPde;
+    d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = seqMask; d.hasPde = needPde; d.armed = true;
     d.seqBuf.clear(); d.hostSeq = hostSeqMask(seqMask, n, d.seqBuf);
+    if (headsTight) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
     return out;
   }
   std::vector<float> tmHost(pairs), chainHost(pairs);
