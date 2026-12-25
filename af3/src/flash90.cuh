@@ -2438,26 +2438,29 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 // an SM were level or behind at every length: 512 0.367-0.391, 1,024 2.33-2.49; a ring of two at four rows 0.391 / 2.40.)
 #if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
 // Gated f16 Q, K, V and G at more than four heads (Mol-1, OpenDDE), V at GATE_OUT.vScale: the 4 x 4 kernel, bf16 out through the gates.
-inline void runGated16(const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops) {
+inline void runGated16(const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops,
+                       size_t irs = 0, size_t ips = 0) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (stride % 8 || rows > (size_t)1 << 20) { fprintf(stderr, "flash90: gated 4 x 4: bias stride %d, %zu rows\n", stride, rows); lfExit(1); }
-  GATE_OUT.att = true;
   const size_t W = (size_t)heads * 32;
+  const size_t posS = ips ? ips : 4 * W, rowS = irs ? irs : (size_t)n * 4 * W;
+  GATE_OUT.att = true;
   const bool rowHeads = (sms >= 132 && n <= 1400) || n <= 1280;
   const auto l2 = l2pEnum(rowHeads ? 3 : 1), qL2 = l2pEnum(rowHeads ? 3 : 0);
   Params p{};
-  const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, rows}, pitch[] = {(uint64_t)4 * W * 2, (uint64_t)W * 2, (uint64_t)n * 4 * W * 2};
+  const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, rows}, pitch[] = {(uint64_t)posS * 2, (uint64_t)W * 2, (uint64_t)rowS * 2};
   const cuuint32_t box[] = {32, BK, 2, 4}, step[] = {1, 1, 1, 1};
   const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4, const_cast<half*>(qkvg), shape, pitch, box, step,
       CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, l2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 gated K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
-  p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)4 * W, (uint64_t)n, rows }, { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 },
+  p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)4 * W, (uint64_t)n, rows }, { (uint64_t)posS * 2, (uint64_t)rowS * 2 },
                   { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2);
   p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads }, { (uint64_t)stride * 2, (uint64_t)n * stride * 2 },
                  { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(n > 1024 ? 0 : 3));
   p.out = out; p.outRowStride = ors; p.outPosStride = ops;
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.outSc = 1.f / GATE_OUT.vScale; p.approx = approxExpAllowed();
   p.gate8 = reinterpret_cast<const uint8_t*>(qkvg);
+  p.gateRowStride = rowS; p.gatePosStride = posS;
   p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
   p.items = ((n + BQ - 1) / BQ + 3) / 4 * (int)((rows + 3) / 4) * heads;
   launchStreamRows16_4x4TU(p, sms, (n - 1) % BK + 1, rowHeads, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);

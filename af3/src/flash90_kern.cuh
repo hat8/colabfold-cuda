@@ -87,6 +87,7 @@ struct Params {
   float vShift = 0.f;        // (--approx 16b V shift folded into Wv; subtracted in writeOut4x4 after 1/l normalization)
   const uint8_t* gate8 = nullptr;   // (gated 4 x 4: qkvg's rows as bytes, a row [n][8 W], the gates e4m3 x16 in its last quarter's head)
   // (with pv8tPack: a pair's queries and gates alone, [2 W], the gates its second half)
+  size_t gateRowStride = 0, gatePosStride = 0; // (GATED==2 half gate strides in halves; 0 = contiguous [n][4W])
   float e8Sc = 1.f;                 // (gated 4 x 4: the e4m3 output's scale)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };

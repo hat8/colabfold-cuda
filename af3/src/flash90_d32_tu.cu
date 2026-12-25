@@ -53,6 +53,7 @@ void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void
   gPvOvf = pvOvf;
   if (irs) {                          // (runStrided)
     if (GATE_OUT.in) { fprintf(stderr, "flash90: a strided grid under GATE_OUT\n"); lfExit(1); }
+    if (bf16Out && GATE_OUT.vScale != 1.f && !GATE_OUT.k8) { runGated16(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, irs, ips); return; }
     if (bf16Out) runR<4, 3, __nv_bfloat16, 1, 32>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops, irs, ips);
     else runR<4, 3, half, 1, 32>(qkvg, bias, stride, static_cast<half*>(out), n, heads, rows, scale, qBias, ors, ops, irs, ips);
   } else if (bf16Out) runImpl<__nv_bfloat16, 32>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops);

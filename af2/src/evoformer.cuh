@@ -395,9 +395,19 @@ inline const half* scaledV(const half* w, int C, int Wp, float s) {
   scaleVColumnsK<<<blocks((size_t)C * 4 * Wp), 256, 0, STREAM>>>(w, d, C, Wp, s);
   return made[w] = d;
 }
+#ifndef LF_AF2_MSA_COL_4X4
+#define LF_AF2_MSA_COL_4X4 1
+#endif
 inline float msaRowVScale(int L, int H, int D) {
   static const bool hopper = hopperKernels();
   return hopper ? fl90::gated4x4VScale(L, H, D) : 1.f;
+}
+inline float msaColVScale(int rowsN, int H, int D, int L) {
+  static const bool hopper = hopperKernels();
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (!LF_AF2_MSA_COL_4X4 || !hopper || sms < 114 || D != 32 || H <= 4 || H > 16 || rowsN < 384 || rowsN > 2047 || L < 64) return 1.f;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || fl90::pvHaccVScaleK(rowsN) != 5) return 1.f;
+  return ldexpf(1.f, -5);
 }
 // the MSA16 stack's row (NB false: the pair bias) and column (NB: none) attention, bf16 out, with the pair track's
 // speculative softmax (flashGrid2R's SPEC), and the row attention its 64-key tiles where an SM holds two blocks of them
@@ -421,16 +431,26 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
       return;
     }
   }
-  if (vScale != 1.f) { fprintf(stderr, "af2 msa row attention: scaled V and no kernel for it\n"); lfExit(1); }
   // (NEON's: a Hopper card's flash90 for the columns too, in the MSA's strided layout, and for rows of an f16 output)
   static const bool msaFl90 = hopperKernels();
   if (msaFl90 && n >= 64 && rows >= 8 && heads <= 16 && stride % 8 == 0) {
     const half* b = NB ? zeroBias(heads, n, stride) : bias;
     const size_t W = (size_t)heads * 32;
     const size_t irs = rowStride ? rowStride : (size_t)n * 4 * W, ips = posStride ? posStride : 4 * W;
+    if constexpr (std::is_same_v<B16, __nv_bfloat16>) {
+      if (vScale != 1.f) {
+        fl90::GATE_OUT = fl90::GateOut{}; fl90::GATE_OUT.vScale = vScale;
+        fl90::runStrided<B16>(qkvg, b, stride, o, n, heads, rows, scale, outRowStride ? outRowStride : (size_t)n * W, outPosStride ? outPosStride : W, irs, ips);
+        if (!fl90::GATE_OUT.att) { fprintf(stderr, "af2 msa col attention: scaled V was not read by the kernel it was scaled for\n"); lfExit(1); }
+        fl90::GATE_OUT = fl90::GateOut{};
+        return;
+      }
+    }
+    if (vScale != 1.f) { fprintf(stderr, "af2 msa attention: scaled V and no kernel for it\n"); lfExit(1); }
     fl90::runStrided<B16>(qkvg, b, stride, o, n, heads, rows, scale, outRowStride ? outRowStride : (size_t)n * W, outPosStride ? outPosStride : W, irs, ips);
     return;
   }
+  if (vScale != 1.f) { fprintf(stderr, "af2 msa attention: scaled V and no kernel for it\n"); lfExit(1); }
   if (!NB && flash2RWideKeysFor(n))
     flashGrid2RRun<32, 2, 64, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
   else
@@ -731,7 +751,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         return;
       }
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-      f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
+      const float vsC = t.msaOnes && stride % 8 == 0 ? msaColVScale(rowsN, w.H, w.D, L) : 1.f;
+      f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + (vsC == 1.f ? "/qkvg" : "/qkvg.vs"), scaledV(w.qkvg, C, Wp, vsC), C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
       if (!t.msaOnes) {
         float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
         if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
@@ -750,7 +771,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       }
       B16* o = scratch<B16>("fatt.o16", rows * Wp);
       msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
-                                                       (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
+                     (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp, vsC);
       if (emit) {
         F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
@@ -790,7 +811,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       return;
     }
     half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-    ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+    const float vsC16 = BF && t.msaOnes && stride % 8 == 0 ? msaColVScale(rowsN, w.H, w.D, L) : 1.f;
+    ltGemm(xn, scaledV(w.qkvg, C, Wp, vsC16), qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
     if (!t.msaOnes) {
       float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
       if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
@@ -810,7 +832,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     }
     B16* o = scratch<B16>("fatt.o16", rows * Wp);
     msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
-                                                     (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
+                   (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp, vsC16);
     // ...and its output projection writes the MSA transition's LayerNorm'd rows (outln.cuh), where room allows them whole
     if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       B16* xt = scratch<B16>(TR_LN, rows * C);

@@ -866,7 +866,10 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       const size_t W2 = (size_t)p.heads * 32;
       uint32_t gw[4] = {0u, 0u, 0u, 0u};
       if (on) {
-        const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + ((size_t)(row0 + wg) * p.n + i) * 4 * W2 + 3 * W2 + h * 32 + tig * 8);
+        const size_t gOff = p.gateRowStride
+            ? ((size_t)(row0 + wg) * p.gateRowStride + (size_t)i * p.gatePosStride)
+            : (((size_t)(row0 + wg) * p.n + i) * 4 * W2);
+        const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + gOff + 3 * W2 + h * 32 + tig * 8);
         gw[0] = v.x; gw[1] = v.y; gw[2] = v.z; gw[3] = v.w;
       }
       lanes4x4w(tig, gw);
