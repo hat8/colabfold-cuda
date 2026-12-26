@@ -10,8 +10,9 @@
 //                            excludes confidence.*, ddeConfidence.*, affinity.*, C=128, --no-fp8*, --f32.
 //   -DLF_MXFP8_GOUT_SM12=2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
+// (off until FoldBench has scored it: the column path's product alone is, with #401)
 #ifndef LF_MXFP8_GOUT_SM12
-#define LF_MXFP8_GOUT_SM12 1
+#define LF_MXFP8_GOUT_SM12 0
 #endif
 #ifndef LF_MXFP8_GOUT_MIN_C
 #define LF_MXFP8_GOUT_MIN_C 256
