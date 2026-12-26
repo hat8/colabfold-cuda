@@ -1,5 +1,6 @@
 #pragma once
 #include "flash90_kern.cuh"
+#include "q16bytes.h"
 #include "flash90_long.h"
 
 namespace fl90 {
@@ -191,6 +192,7 @@ inline LF_TLS int KV16_L = 0, KV16_T = 0;
 inline LF_TLS bool BIAS_T = false;
 inline LF_TLS float V_SHIFT = 0.f;
 inline LF_TLS bool Q_PACKED = false;
+inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)
 #ifndef LF_FL8_QPACKED_961
 #define LF_FL8_QPACKED_961 1
 #endif

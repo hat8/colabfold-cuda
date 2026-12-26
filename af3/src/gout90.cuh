@@ -6,6 +6,7 @@
 // formed in the pair tile in shared memory and stored by TMA.
 #pragma once
 #include "tu_common.cuh"
+#include "q16bytes.h"
 #include <cuda/annotated_ptr>
 #include "gridbias90.cuh"
 #if !defined(LF_GOUT90_TU)

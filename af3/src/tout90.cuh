@@ -7,6 +7,7 @@
 // (The form is ESMFold2's triOut90K, ef2/src/pair90.cuh, at this model's width and with the gate read rather than recomputed.)
 #pragma once
 #include "tu_common.cuh"
+#include "q16bytes.h"
 #if !defined(LF_TOUT90_TU)
 #include "gin90.cuh"
 #endif
@@ -745,6 +746,7 @@ struct ParamsTG {
   bool edgeFirst = false;
   CUtensorMap mv8t;
   bool v8t = false, v8tOnly = false, qPk = false;
+  bool q16b = false;         // (LF_Q16_BYTES: 16-bit mode, the queries stored e4m3 through mo8)
   uint32_t v8sc = 0x3c003c00u;
   uint8_t* kvPack = nullptr;
   int kvT = 0;
@@ -1650,6 +1652,32 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + wg);
       }
+      if constexpr (LF_Q16_BYTES && PACKED && !K8 && EPI_H && HACC) {
+        if (blk == 0 && p.q16b) {
+          const __half2 scH2 = __float2half2_rn(p.q16s);
+          const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
+          const uint32_t swB = ((uint32_t)rl >> 2) & 1u;
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const uint32_t off = (uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swB) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+            uint32_t s0, s1; uint16_t e0, e1;
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s0) : "r"(acc[2 * nb]),     "r"(sc2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s1) : "r"(acc[2 * nb + 1]), "r"(sc2));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(s0));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(s1));
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * 32u + off)       = e0;
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * 32u + off) = e1;
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          barSync(1 + wg);
+          if (issuer) {
+            asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i), "r"(0) : "memory");
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+          return;
+        }
+      }
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
         if constexpr (PACKED) {
           if (blk == 1) {
@@ -2350,7 +2378,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   FUSE_GIN.vScale = fl90::pvHaccVScale(L, FUSE_GIN.heads, 32, FUSE_GIN.k8, FUSE_GIN.q8);
   p.vs = FUSE_GIN.vScale;
   {
-    fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
+    fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false; fl90::Q_BYTES = false;
     const int pv8 = fl90::pv8Level();
     if (pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32)) {
       const int T = (L + 63) / 64;
@@ -2400,7 +2428,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       const int T = (L + 63) / 64;
       const size_t qBytes = ((size_t)L * L * 256u + 1023u) & ~1023u;
       uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
-      if (fl90::q16PackedOn(L)) {
+      if (LF_Q16_BYTES && q16Pre && lfmath::allowApprox()) {
+        p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
+                           { 32, (uint64_t)L * 32, (uint64_t)L * L * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+        p.q16b = true; fl90::Q_BYTES = true;
+      } else if (fl90::q16PackedOn(L)) {
         p.mo = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
                           { 64, (uint64_t)L * 64, (uint64_t)L * L * 64 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
         p.qPk = true; fl90::Q_PACKED = true;

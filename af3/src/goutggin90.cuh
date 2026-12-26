@@ -85,6 +85,7 @@ struct ParamsGG {
   int pf = 0;
   uint32_t* dynCtr = nullptr;
   bool tt = false, v8t = false, v8tOnly = false, qPk = false;
+  bool q16b = false;         // (LF_Q16_BYTES: 16-bit mode, the queries stored e4m3 through mo8)
   uint32_t v8sc = 0x3c003c00u;
   CUtensorMap mv8t;
   uint8_t* kvPack = nullptr;
@@ -1159,6 +1160,41 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + cw);
       }
+      if constexpr (LF_Q16_BYTES && PACKED && !K8 && HACC) {
+        if (blk == 0 && p.q16b) {
+          const __half2 scH2 = __float2half2_rn(p.q16s);
+          const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
+          const uint32_t swB = ((uint32_t)rl >> 2) & 1u;
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const uint32_t off = (uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swB) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+            uint32_t s0, s1; uint16_t e0, e1;
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s0) : "r"(acc[2 * nb]),     "r"(sc2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s1) : "r"(acc[2 * nb + 1]), "r"(sc2));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(s0));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(s1));
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * 32u + off)       = e0;
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * 32u + off) = e1;
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          barSync(1 + cw);
+          if (issuer) {
+            asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(b0), "r"(ar), "r"(0) : "memory");
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            if constexpr (DYN) {
+              if (startNextP && tNxt < p.tiles) {
+                asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+                issuePId(tNxt);
+              }
+            } else if (startNextP && k + NST_BUF < nIter) {
+              asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+              issueP(k + NST_BUF);
+            }
+          }
+          return;
+        }
+      }
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
         if constexpr (PACKED) {
           if (blk == 1) {
@@ -1664,7 +1700,7 @@ void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = true;
   const fl90::GateOut& go = fl90::GATE_OUT;
-  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
+  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false; fl90::Q_BYTES = false;
   if (!on || tr || ((ob || go.qb) && !gridbias90::enabled()) || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8Asked90();
   static const bool q8on = true;
@@ -1975,7 +2011,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                       { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                       { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (fl90::q16PackedOn(n)) {
+    if (LF_Q16_BYTES && p.q16s != 0.f && lfmath::allowApprox()) {
+      p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
+                         { 32, (uint64_t)n * 32, (uint64_t)n * n * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+      p.q16b = true; fl90::Q_BYTES = true;
+    } else if (fl90::q16PackedOn(n)) {
       p.mo = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
                         { 64, (uint64_t)n * 64, (uint64_t)n * n * 64 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
       p.qPk = true; fl90::Q_PACKED = true;
