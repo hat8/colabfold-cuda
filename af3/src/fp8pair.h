@@ -19,9 +19,12 @@ constexpr size_t triIn8Smem() {
   const size_t main = 2 * stage + (ab > t2s ? ab : t2s);
   return rows > main ? rows : main;
 }
-// sm_120: the triangle's output kernel makes the gate itself (triout8g.cuh), which triIn8K then neither computes nor writes. Off: -DLF_TRIOUT_G8=0
+// sm_120/sm_89: the triangle's output kernel makes the gate itself (triout8g.cuh), which triIn8K then neither computes nor writes. Off: -DLF_TRIOUT_G8=0
 #ifndef LF_TRIOUT_G8
 #define LF_TRIOUT_G8 1
+#endif
+#ifndef LF_TRIOUT_G8_SM89
+#define LF_TRIOUT_G8_SM89 1
 #endif
 constexpr size_t triOutG8Smem() { return (size_t)32768 + 16384 + 1024 + 8 * 6144; }
 bool triOutG8Compiled();      // (the kernel for this card is in the binary; its shared memory is set)

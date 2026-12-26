@@ -104,7 +104,7 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
 // the triangle's output with its gate made there (triout8g.cuh): asked BEFORE triIn8, which then writes no gate. prod, pair: 16-byte aligned.
 // (whole block, RTX PRO 4000: +0.9% at 208 to 224 tokens, level at 232 and 240, -0.7% at 256, -1.7% at 263, -2.4% at 400, -2.9% at 1,000)
 inline bool triOutG8Takes(const void* prod, const void* pair, int np, int C) {
-  if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || ccOf() != 120 || gemm16Sms() >= 114 || C != 128 || np < 240 || np % 16 || !triIn8Applies(C) ||
+  if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || !((ccOf() == 120 && gemm16Sms() < 114) || (LF_TRIOUT_G8_SM89 && ccOf() == 89)) || C != 128 || np < 240 || np % 16 || !triIn8Applies(C) ||
       !fitsSmem(triOutG8Smem()) || (((uintptr_t)prod | (uintptr_t)pair) & 15)) return false;
   static LF_TLS int ready = -1;
   if (ready < 0) {

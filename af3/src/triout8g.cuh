@@ -14,7 +14,7 @@ static_assert(TOG_ROWS + TOG_WARPS * TOG_ROW == f8a::triOutG8Smem(), "fp8pair.h'
 __global__ void __launch_bounds__(TOG_WARPS * 32, 1) triOutG8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wo, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const F8* __restrict__ Wg8, float alpha, __nv_bfloat16* __restrict__ pair, int n, int np, bool direct) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_P8_DEVICE      // (not LF_LN8's switch: this kernel has no other form)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_TRIOUT_G8_SM89 && __CUDA_ARCH__ == 890)) && LF_P8_DEVICE      // (not LF_LN8's switch: this kernel has no other form)
   constexpr int C = 128, NTH = TOG_WARPS * 32, KS = C / 16, KG = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Ws = reinterpret_cast<half*>(smem);                    // [4 tiles][C k][32 n], a row's 16-byte chunks ^ ((k >> 1) & 3)
