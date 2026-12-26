@@ -44,7 +44,7 @@ void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const flo
 bool triOutG8Compiled() {
 #if LF_TRIOUT_G8
   cudaFuncAttributes a{};
-  return cudaFuncGetAttributes(&a, triOutG8K) == cudaSuccess && a.ptxVersion == 120 &&
+  return cudaFuncGetAttributes(&a, triOutG8K) == cudaSuccess && (a.ptxVersion == 120 || (LF_TRIOUT_G8_SM89 && a.ptxVersion == 89)) &&
          cudaFuncSetAttribute(triOutG8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)triOutG8Smem()) == cudaSuccess;
 #else
   return false;
