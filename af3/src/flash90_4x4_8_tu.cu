@@ -2,6 +2,11 @@
 #include "flash90_4x4_common.cuh"
 
 namespace fl90 {
+// The last fragment's codes of a row are kept in their registers until its product is done by folding their top bit into the
+// overflow mask. A code's sign is 0 in a real row; in a padding row (n % 4 != 0), whose packed keys nobody writes, it is whatever
+// memory held, so it goes to that row's own bit, which writeOut4x4 reads for a live row alone. (In row 0's it sent warm OpenDDE
+// jobs to the FP32 rerun.)
+FL90_DEVI uint32_t pinRow(uint32_t code, uint32_t bit) { return (code >> 31) ? bit : 0u; }
 
 // X85/X114/X120: 8-bit (E4M3 Q/K, FP16 V/Bias or PV8T E4M3 V^T or packed 16 KiB K8+V8T) R=4 rows x TQ=4 query tiles.
 // When QWG=true (V8T>0), quads assign 1 query tile per WG across 4 rows, holding 8 bias words in registers and preserving fused PV + next QK overlap.
@@ -570,7 +575,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           } else { \
             softmaxPV8_4x4<CW, FIRST, true, 0, STG, false, BIAS_T>(carry, a2, thresh2, bFold2, ovfMask, 16u, vdTile + (uint64_t)wgU * (V8_RSTEP >> 4), next, curS, bBase0, bBase1, bBase2, bBase3); \
             wgWait0(); fenceR(carry); a2.fence(); \
-            if constexpr (LAST == 32 || LAST == 64) { ovfMask |= (carry[LAST / 8 - 1] >> 31); } \
+            if constexpr (LAST == 32 || LAST == 64) { ovfMask |= pinRow(carry[LAST / 8 - 1], 32u); } \
             __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           } \
         } while (0)
@@ -810,7 +815,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             curS = nxtS; curPh = nxtPh; \
           } else { \
             wgWait0(); fenceR(next); a3.fence(); \
-            if constexpr (LF_FL8_4X4_OPT && (LAST == 32 || LAST == 64)) { ovfMask |= (next[LAST / 8 - 1] >> 31); } \
+            if constexpr (LF_FL8_4X4_OPT && (LAST == 32 || LAST == 64)) { ovfMask |= pinRow(next[LAST / 8 - 1], 128u); } \
             if constexpr (LF_FL8_4X4_OPT == 0) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); \
             __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           } \
