@@ -26,9 +26,9 @@
 #ifndef LF_DIFF_I8_SM80
 #define LF_DIFF_I8_SM80 1
 #endif
-// (Boltz-2's, with Q and K in FP16, waits for its score; OpenBind-0's INT8 denoiser missed the DockQ limit)
+// (Boltz-2's keeps Q and K in FP16, and passed FoldBench so; OpenBind-0's INT8 denoiser missed the DockQ limit)
 #ifndef LF_DIFF_I8_BOLTZ2
-#define LF_DIFF_I8_BOLTZ2 0
+#define LF_DIFF_I8_BOLTZ2 1
 #endif
 
 #ifndef LF_DIFF_I8_V2
