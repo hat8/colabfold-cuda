@@ -45,7 +45,7 @@ struct Params {
   bool tr, swap;
   CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
   uint8_t* kvPack = nullptr;
-  float q8s = 0.f;             // (LF_Q16_BYTES: ginw90F16K256 with f16 sums stores the queries times this as e4m3, tm_vt, in the 8-bit mode's place)
+  float q8s = 0.f;             // (LF_Q16_BYTES: ginw90F16K256 with f16 sums stores the queries times this, and the gates times 16, as e4m3, tm_vt, in the 8-bit mode's places)
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -1676,7 +1676,12 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
       for (int c = 0; c < 8; ++c) {
         const int cc = 8 * h + c;
         if (gate) {
-          const float2 bv = __ldg(reinterpret_cast<const float2*>(p.qb + gateOff + 8 * c + 2 * q));
+#if LF_Q16_BYTES
+          const int gc = p.q8s != 0.f ? 16 * (c >> 1) + 4 * q + 2 * (c & 1) : 8 * c + 2 * q;      // (packTransposeF16K's order)
+#else
+          const int gc = 8 * c + 2 * q;
+#endif
+          const float2 bv = __ldg(reinterpret_cast<const float2*>(p.qb + gateOff + gc));
           const uint32_t b2 = pack_h2(bv.x, bv.y);
           asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(hA[c]) : "r"(accH[2 * cc]),     "r"(b2));
           asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(hB[c]) : "r"(accH[2 * cc + 1]), "r"(b2));
@@ -1692,8 +1697,8 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
       }
       named_bar_sync(bar, 128);
 #if LF_Q16_BYTES
-      if (p.q8s != 0.f && col0 < C) {      // (64 columns x 64 rows of e4m3, 64 B swizzled, as ginw90K256's epilogue stores them)
-        const uint32_t qs = pack_h2(p.q8s, p.q8s), sw64 = (uint32_t)((srow >> 1) & 3);
+      if (p.q8s != 0.f && (col0 < C || col0 >= 3 * C)) {      // (64 columns x 64 rows of e4m3, 64 B swizzled, as ginw90K256's epilogue stores them)
+        const float s8 = col0 < C ? p.q8s : 16.f; const uint32_t qs = pack_h2(s8, s8), sw64 = (uint32_t)((srow >> 1) & 3);
         auto e4 = [&](uint32_t a, uint32_t b_) -> uint32_t {
           uint16_t u, v;
           asm("mul.rn.f16x2 %0, %0, %1;\n" : "+r"(a) : "r"(qs)); asm("mul.rn.f16x2 %0, %0, %1;\n" : "+r"(b_) : "r"(qs));
@@ -1708,7 +1713,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
         }
         fence_proxy_async();
         named_bar_sync(bar, 128);
-        if (elect) { tma_store_3d(&p.tm_vt, sbuf, col0, (int)wg0, 0); tma_commit(); }
+        if (elect) { tma_store_3d(&p.tm_vt, sbuf, col0 < C ? col0 : col0 + 3 * C, (int)wg0, 0); tma_commit(); }
         return;
       }
 #endif
@@ -1810,12 +1815,14 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
 }
 
 __global__ void packTransposeF16K(const half* __restrict__ src, half* __restrict__ dst, int C, int N, int secPad = 0) {
-  const int dstRows = secPad ? (4 * secPad) : N;
+  const int dstRows = secPad > 0 ? (4 * secPad) : N;
   const size_t tot = (size_t)dstRows * C;
   for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < tot; idx += (size_t)gridDim.x * blockDim.x) {
     const int n = (int)(idx / C), k = (int)(idx - (size_t)n * C);
     int col = n;
-    if (secPad) {
+    if (secPad < 0) {      // (LF_Q16_BYTES: queries and gates in the order a register fragment of halves needs to store rows of bytes)
+      if (n < C || n >= 3 * C) col = (n & ~15) + 4 * ((n >> 1) & 3) + 2 * ((n >> 3) & 1) + (n & 1);
+    } else if (secPad) {
       const int sec = n / secPad, loc = n - sec * secPad;
       if (loc >= C) { dst[idx] = __float2half(0.f); continue; }
       col = sec * C + loc;
@@ -2007,15 +2014,15 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   if (!fp8TriHopper()) {
     const bool use256 = (mode16() >= 2);
     if (use256) {
-      static std::map<std::pair<const half*, const half*>, half*> packed256;
-      static const bool hook256 = (FORGET_HOOKS.push_back([] { packed256.clear(); }), true);
+      static std::map<std::pair<const half*, const half*>, half*> packed256[2];      // ([1]: for queries stored as bytes)
+      static const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
       (void)hook256;
-      half*& w16 = packed256[{Wq, Wb}];
+      half*& w16 = packed256[q8s != 0.f][{Wq, Wb}];
       const size_t eQ = (size_t)NQ * C, eB = (size_t)heads * C;
       if (!w16) {
         w16 = wpool<half>(eQ + (size_t)16 * C);
         CK(cudaMemsetAsync(w16 + eQ, 0, (size_t)16 * C * sizeof(half), STREAM));
-        launchPackF16TU(Wq, Wb, w16, C, NQ, heads, 0, eQ, STREAM);
+        launchPackF16TU(Wq, Wb, w16, C, NQ, heads, q8s != 0.f ? -1 : 0, eQ, STREAM);
       }
       Params p{};
       p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},

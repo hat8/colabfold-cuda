@@ -3663,7 +3663,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), C, 4 * Wd, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
                              tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s);
-          if (q8s != 0.f) fl90::Q_BYTES = true;      // (q16bytes.h: no KV16_BUF, so the bytes are the first C of each pair's 8 C)
+          if (q8s != 0.f) fl90::Q_BYTES = true;      // (q16bytes.h, the wide form: no KV16_BUF)
           if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
         }
       }
