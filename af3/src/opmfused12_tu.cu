@@ -10,6 +10,7 @@
 #include <cuda_fp8.h>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 #include "pair16.h"
 #include "tu_common.cuh"
 
@@ -280,21 +281,25 @@ packOpmOutWH16K(const half* __restrict__ wOut, half* __restrict__ w16) {
 //    +64 B slab stagger on sP (4160 B/slab) eliminates 100% of sP uint2 store bank conflicts!
 //    cb+1 L,R TMA prefetch overlaps with cb Output Projection (disjoint sLR / sP / sW).
 // =================================================================================================
-constexpr int MX_ST_LR = 3, MX_ST_W = 2;
-constexpr int MX_LR_A = 128 * 64, MX_LR_B = 128 * 64, MX_LR_STG = MX_LR_A + MX_LR_B; // 16,384 B
+// NCB blocks of eight c channels are contracted together: with two, the right operand is read twice a tile instead of four times
+// (a quarter fewer bytes for the same products) and the block changes phase half as often.
+constexpr int MX_ST_W = 2;
+constexpr int MX_LR_B = 128 * 64;
 constexpr int MX_SLAB_P = 64 * 64 + 64;                                               //  4,160 B (+64B stagger)
 constexpr int MX_W_STG = 128 * 64;                                                    //  8,192 B
-constexpr size_t MX_OFF_LR   = 0;
-constexpr size_t MX_OFF_P    = MX_OFF_LR + MX_ST_LR * MX_LR_STG;                      // 49,152 B
-constexpr size_t MX_OFF_W    = (MX_OFF_P + 4 * MX_SLAB_P + 511) & ~(size_t)511;       // 66,048 B (512B aligned for TMA SWIZZLE_64B!)
-constexpr size_t MX_OFF_SFP  = MX_OFF_W + MX_ST_W * MX_W_STG;                         // 82,432 B
-constexpr size_t MX_OFF_BIAS = MX_OFF_SFP + 512;                                      // 82,944 B
-constexpr size_t MX_OFF_BAR  = MX_OFF_BIAS + 512;                                     // 83,456 B
-constexpr size_t MX_SMEM_CHK = 512 + MX_OFF_BAR + (2 * MX_ST_LR + 2 * MX_ST_W) * 8;   // 84,048 B
-static_assert(MX_SMEM_CHK == MX_SMEM && MX_SMEM <= 101376 && (MX_OFF_LR & 511) == 0 && (MX_OFF_W & 511) == 0,
-              "opmFusedMx8K smem layout");
+template <int NCB> struct MxLay {
+  static constexpr int ST_LR = NCB == 2 ? 2 : 3;
+  static constexpr int LR_A = NCB * 128 * 64, LR_STG = LR_A + MX_LR_B;                  // 16,384 / 24,576 B
+  static constexpr size_t OFF_P    = ST_LR * LR_STG;
+  static constexpr size_t OFF_W    = (OFF_P + 4 * NCB * MX_SLAB_P + 511) & ~(size_t)511;   // 512B aligned for TMA SWIZZLE_64B
+  static constexpr size_t OFF_SFP  = OFF_W + MX_ST_W * MX_W_STG;
+  static constexpr size_t OFF_BIAS = OFF_SFP + 512 * NCB;
+  static constexpr size_t OFF_BAR  = OFF_BIAS + 512;
+  static constexpr size_t SMEM     = 512 + OFF_BAR + (2 * ST_LR + 2 * MX_ST_W) * 8;     // 84,048 / 100,928 B
+};
+static_assert(MxLay<1>::SMEM == MX_SMEM && MxLay<2>::SMEM <= 101376, "opmFusedMx8K smem layout");
 
-template <class PT, bool AFTER, int GRP = 8>
+template <class PT, bool AFTER, int NCB = 1, int GRP = 8>
 __global__ void __launch_bounds__(256, 1)
 opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CUtensorMap tmR,
              const __grid_constant__ CUtensorMap tmW,
@@ -304,13 +309,14 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
              int n, int Sp, int nI, int nJ, unsigned* __restrict__ ovf) {
 #if OPM12_MX8_DEV
   extern __shared__ __align__(1024) uint8_t smraw[];
+  using Y = MxLay<NCB>;
   const uint32_t s0 = su(smraw);
   const uint32_t pad = (512u - (s0 & 511u)) & 511u;
   const uint32_t sb = s0 + pad;
   uint8_t* sg = smraw + pad;
-  const uint32_t bars = sb + (uint32_t)MX_OFF_BAR;
-  const uint32_t lrFull = bars, lrEmpty = bars + 8 * MX_ST_LR;
-  const uint32_t wFull = lrEmpty + 8 * MX_ST_LR, wEmpty = wFull + 8 * MX_ST_W;
+  const uint32_t bars = sb + (uint32_t)Y::OFF_BAR;
+  const uint32_t lrFull = bars, lrEmpty = bars + 8 * Y::ST_LR;
+  const uint32_t wFull = lrEmpty + 8 * Y::ST_LR, wEmpty = wFull + 8 * MX_ST_W;
 
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int lin = (int)blockIdx.x;
@@ -322,10 +328,10 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
   const int nk = Sp >> 6, nk128 = Sp >> 7;
   const int nLrows = nI * 512, nRrows = nJ * 128;
 
-  float* sBias = reinterpret_cast<float*>(sg + MX_OFF_BIAS);
+  float* sBias = reinterpret_cast<float*>(sg + Y::OFF_BIAS);
   if (tid < 128) sBias[tid] = bias[tid];
   if (tid == 0) {
-    for (int s = 0; s < MX_ST_LR; ++s) { mb_init(lrFull + 8 * s, 1); mb_init(lrEmpty + 8 * s, 8); }
+    for (int s = 0; s < Y::ST_LR; ++s) { mb_init(lrFull + 8 * s, 1); mb_init(lrEmpty + 8 * s, 8); }
     for (int s = 0; s < MX_ST_W; ++s)  { mb_init(wFull + 8 * s, 1);  mb_init(wEmpty + 8 * s, 8); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
@@ -353,14 +359,14 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
 
   int uLR = 0, uW = 0;
   auto issueLR = [&](int slot, int lRow0, int ks) {
-    const uint32_t st = sb + (uint32_t)(MX_OFF_LR + slot * MX_LR_STG);
+    const uint32_t st = sb + (uint32_t)(slot * Y::LR_STG);
     const uint32_t fb = lrFull + (uint32_t)(8 * slot);
-    mb_expect(fb, MX_LR_STG);
+    mb_expect(fb, Y::LR_STG);
     tma2(st, &tmL, fb, ks * 64, lRow0);
-    tma2(st + MX_LR_A, &tmR, fb, ks * 64, jb * 128);
+    tma2(st + Y::LR_A, &tmR, fb, ks * 64, jb * 128);
   };
   auto issueW = [&](int slot, int kOff) {
-    const uint32_t st = sb + (uint32_t)(MX_OFF_W + slot * MX_W_STG);
+    const uint32_t st = sb + (uint32_t)(Y::OFF_W + slot * MX_W_STG);
     const uint32_t fb = wFull + (uint32_t)(8 * slot);
     mb_expect(fb, MX_W_STG);
     tma2(st, &tmW, fb, kOff, 0);
@@ -370,63 +376,89 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
   if (tid == 0) {
     const int lRow0 = (ib * 4) * 128;
 #pragma unroll
-    for (int p = 0; p < MX_ST_LR; ++p) {
+    for (int p = 0; p < Y::ST_LR; ++p) {
       if (p < nk) issueLR(p, lRow0, p);
     }
   }
 
-  uint8_t* sP = sg + MX_OFF_P;
-  uint8_t* sSfP = sg + MX_OFF_SFP;
+  uint8_t* sP = sg + Y::OFF_P;
+  uint8_t* sSfP = sg + Y::OFF_SFP;
   bool bad = false;
 
-  for (int cb = 0; cb < 4; ++cb) {
+  for (int cb = 0; cb < 4; cb += NCB) {
     const int lRow0 = (ib * 4 + cb) * 128;
-    uint32_t sA[2], sB[8], sA_nxt[2], sB_nxt[8];
-    const int rA0 = lRow0 + wmC * 32 + g + ((lane & 1) << 3);
+    uint32_t sA[2 * NCB], sB[8], sA_nxt[2 * NCB], sB_nxt[8];
+    const int rA0 = lRow0 + wmC * 32 * NCB + g + ((lane & 1) << 3);
     const int rB0 = jb * 128 + wnC * 64 + g;
     auto loadLRsf = [&](int kb, uint32_t* dA, uint32_t* dB) {
       const uint32_t* pA = sfL + (size_t)kb * nLrows + rA0;
       const uint32_t* pB = sfR + (size_t)kb * nRrows + rB0;
-      dA[0] = __ldg(pA); dA[1] = __ldg(pA + 16);
+
+#pragma unroll
+      for (int mt = 0; mt < 2 * NCB; ++mt) dA[mt] = __ldg(pA + mt * 16);
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) dB[nt] = __ldg(pB + nt * 8);
     };
     loadLRsf(0, sA, sB);
-    if (1 < nk128) loadLRsf(1, sA_nxt, sB_nxt);
+    if (NCB == 1 && 1 < nk128) loadLRsf(1, sA_nxt, sB_nxt);
 
-    float accP[2][8][4];
+    float accP[2 * NCB][8][4];
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2 * NCB; ++i)
 #pragma unroll
       for (int j = 0; j < 8; ++j) accP[i][j][0] = accP[i][j][1] = accP[i][j][2] = accP[i][j][3] = 0.f;
 
     // 1) Contraction loop over S (128x128xSp MXFP8)
     for (int ks = 0; ks < nk; ++ks) {
-      const int idx = uLR + ks, slot = idx % MX_ST_LR;
-      if (tid == 0 && ks >= 1 && ks - 1 + MX_ST_LR < nk) {
-        const int prevIdx = idx - 1, nxtSlot = prevIdx % MX_ST_LR;
-        mb_wait(lrEmpty + 8 * nxtSlot, (uint32_t)((prevIdx / MX_ST_LR) & 1));
-        issueLR(nxtSlot, lRow0, ks - 1 + MX_ST_LR);
+      const int idx = uLR + ks, slot = idx % Y::ST_LR;
+      if (tid == 0 && ks >= 1 && ks - 1 + Y::ST_LR < nk) {
+        const int prevIdx = idx - 1, nxtSlot = prevIdx % Y::ST_LR;
+        mb_wait(lrEmpty + 8 * nxtSlot, (uint32_t)((prevIdx / Y::ST_LR) & 1));
+        issueLR(nxtSlot, lRow0, ks - 1 + Y::ST_LR);
       }
       __syncwarp();
-      mb_wait(lrFull + 8 * slot, (uint32_t)((idx / MX_ST_LR) & 1));
-      const uint32_t aT = sb + (uint32_t)(MX_OFF_LR + slot * MX_LR_STG), bT = aT + MX_LR_A;
+      mb_wait(lrFull + 8 * slot, (uint32_t)((idx / Y::ST_LR) & 1));
+      const uint32_t aT = sb + (uint32_t)(slot * Y::LR_STG), bT = aT + Y::LR_A;
 
+      if constexpr (NCB == 2) {
+        // (one k-half's operands at a time: both together are 64 registers, and the kernel spills)
+        auto half32 = [&](auto bid, int kk) {
+          uint32_t a[4][4], b[8][2];
+#pragma unroll
+          for (int np = 0; np < 8; np += 2) {
+            uint32_t r[4]; ldsm4(r, bT + off64B(wnC * 64, np, kk));
+            b[np][0] = r[0]; b[np][1] = r[1]; b[np + 1][0] = r[2]; b[np + 1][1] = r[3];
+          }
+#pragma unroll
+          for (int mt = 0; mt < 4; ++mt) ldsm4(a[mt], aT + off64A(wmC * 64, mt, kk));
+#pragma unroll
+          for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) mx8<decltype(bid)::value>(accP[mt][nt], a[mt], b[nt][0], b[nt][1], sA[mt], sB[nt]);
+        };
+        if ((ks & 1) == 0) { half32(std::integral_constant<int, 0>{}, 0); half32(std::integral_constant<int, 1>{}, 1); }
+        else               { half32(std::integral_constant<int, 2>{}, 0); half32(std::integral_constant<int, 3>{}, 1); }
+        fence_async_smem();
+        __syncwarp();
+        if (lane == 0) mb_arrive(lrEmpty + 8 * slot);
+        if ((ks & 1) == 1 && ks + 1 < nk) loadLRsf((ks + 1) >> 1, sA, sB);
+        continue;
+      }
       uint32_t aReg[2][2][4], bReg[2][8][2];
 #pragma unroll
       for (int np = 0; np < 8; np += 2) {
         uint32_t r[4]; ldsm4(r, bT + off64B(wnC * 64, np, 0));
         bReg[0][np][0] = r[0]; bReg[0][np][1] = r[1]; bReg[0][np + 1][0] = r[2]; bReg[0][np + 1][1] = r[3];
       }
-      ldsm4(aReg[0][0], aT + off64A(wmC * 32, 0, 0));
-      ldsm4(aReg[0][1], aT + off64A(wmC * 32, 1, 0));
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) ldsm4(aReg[0][mt], aT + off64A(wmC * 32, mt, 0));
 #pragma unroll
       for (int np = 0; np < 8; np += 2) {
         uint32_t r[4]; ldsm4(r, bT + off64B(wnC * 64, np, 1));
         bReg[1][np][0] = r[0]; bReg[1][np][1] = r[1]; bReg[1][np + 1][0] = r[2]; bReg[1][np + 1][1] = r[3];
       }
-      ldsm4(aReg[1][0], aT + off64A(wmC * 32, 0, 1));
-      ldsm4(aReg[1][1], aT + off64A(wmC * 32, 1, 1));
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) ldsm4(aReg[1][mt], aT + off64A(wmC * 32, mt, 1));
 
       if ((ks & 1) == 0) {
 #pragma unroll
@@ -451,7 +483,9 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
       if ((ks & 1) == 1) {
         const int nextKb = (ks >> 1) + 1;
         if (nextKb < nk128) {
-          sA[0] = sA_nxt[0]; sA[1] = sA_nxt[1];
+
+#pragma unroll
+          for (int mt = 0; mt < 2; ++mt) sA[mt] = sA_nxt[mt];
 #pragma unroll
           for (int nt = 0; nt < 8; ++nt) sB[nt] = sB_nxt[nt];
           if (nextKb + 1 < nk128) loadLRsf(nextKb + 1, sA_nxt, sB_nxt);
@@ -472,10 +506,11 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
     __syncwarp();
     const int slP = g >> 1, k64P = (g & 1) * 32 + t * 8, chP = k64P >> 4, sub8P = k64P & 15;
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int mt = 0; mt < 2 * NCB; ++mt) {
+      const int row16 = wmC * 2 * NCB + mt, cbl = row16 >> 3;            // (rows of 16: eight a c block)
 #pragma unroll
       for (int sub = 0; sub < 2; ++sub) {
-        const int iLoc = wmC * 4 + mt * 2 + sub;
+        const int iLoc = (row16 & 7) * 2 + sub;
         const bool iOk = (i0 + iLoc) < n;
 #pragma unroll
         for (int jh = 0; jh < 2; ++jh) {
@@ -497,22 +532,22 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
           const float inv = ue8m0Inv(code);
           const uint2 q2 = make_uint2(e4x4(v0 * inv, v1 * inv, v2 * inv, v3 * inv),
                                       e4x4(v4 * inv, v5 * inv, v6 * inv, v7 * inv));
-          const int swOff = slP * MX_SLAB_P + pairId * 64 + ((chP ^ ((pairId >> 1) & 3)) << 4) + sub8P;
+          const int swOff = (cbl * 4 + slP) * MX_SLAB_P + pairId * 64 + ((chP ^ ((pairId >> 1) & 3)) << 4) + sub8P;
           *reinterpret_cast<uint2*>(sP + swOff) = q2;
-          if (t == 0) sSfP[pairId * 8 + g] = (uint8_t)code;
+          if (t == 0) sSfP[(cbl * 64 + pairId) * 8 + g] = (uint8_t)code;
         }
       }
     }
     __syncthreads();
 
     // Overlap cb+1 L,R TMA prefetch with cb Output Projection (sLR is completely idle during Output Projection)
-    if (tid == 0 && cb < 3) {
-      const int nxtLRow0 = (ib * 4 + cb + 1) * 128;
+    if (tid == 0 && cb + NCB < 4) {
+      const int nxtLRow0 = (ib * 4 + cb + NCB) * 128;
 #pragma unroll
-      for (int p = 0; p < MX_ST_LR; ++p) {
+      for (int p = 0; p < Y::ST_LR; ++p) {
         if (p < nk) {
-          const int idx = uLR + p, slot = idx % MX_ST_LR;
-          if (idx >= MX_ST_LR) mb_wait(lrEmpty + 8 * slot, (uint32_t)(((idx / MX_ST_LR) - 1) & 1));
+          const int idx = uLR + p, slot = idx % Y::ST_LR;
+          if (idx >= Y::ST_LR) mb_wait(lrEmpty + 8 * slot, (uint32_t)(((idx / Y::ST_LR) - 1) & 1));
           issueLR(slot, nxtLRow0, p);
         }
       }
@@ -522,21 +557,21 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
     const uint32_t* sSfP32 = reinterpret_cast<const uint32_t*>(sSfP);
     const int pRowBase = wmY * 32 + g + ((lane & 1) << 3);
     const int wColBase = wnY * 32 + g;
-    for (int sl = 0; sl < 4; ++sl) {
+    for (int sl = 0; sl < 4 * NCB; ++sl) {
       const int idx = uW + sl, slot = idx % MX_ST_W;
-      if (tid == 0 && sl >= 1 && sl - 1 + MX_ST_W < 4) {
+      if (tid == 0 && sl >= 1 && sl - 1 + MX_ST_W < 4 * NCB) {
         const int prevIdx = idx - 1, nxtSlot = prevIdx % MX_ST_W;
         mb_wait(wEmpty + 8 * nxtSlot, (uint32_t)((prevIdx / MX_ST_W) & 1));
         issueW(nxtSlot, cb * 256 + (sl - 1 + MX_ST_W) * 64);
       }
       __syncwarp();
       mb_wait(wFull + 8 * slot, (uint32_t)((idx / MX_ST_W) & 1));
-      const uint32_t pT = sb + (uint32_t)(MX_OFF_P + sl * MX_SLAB_P);
-      const uint32_t wT = sb + (uint32_t)(MX_OFF_W + slot * MX_W_STG);
-      const int kHalf = sl >> 1;
-      const uint32_t sP0 = sSfP32[(pRowBase + 0) * 2 + kHalf];
-      const uint32_t sP1 = sSfP32[(pRowBase + 16) * 2 + kHalf];
-      const uint32_t* pSfW = sfW + (size_t)(cb * 2 + kHalf) * 128 + wColBase;
+      const uint32_t pT = sb + (uint32_t)(Y::OFF_P + sl * MX_SLAB_P);
+      const uint32_t wT = sb + (uint32_t)(Y::OFF_W + slot * MX_W_STG);
+      const int kHalf = (sl >> 1) & 1, cbl = sl >> 2;
+      const uint32_t sP0 = sSfP32[(cbl * 64 + pRowBase + 0) * 2 + kHalf];
+      const uint32_t sP1 = sSfP32[(cbl * 64 + pRowBase + 16) * 2 + kHalf];
+      const uint32_t* pSfW = sfW + (size_t)((cb + cbl) * 2 + kHalf) * 128 + wColBase;
       uint32_t sW[4];
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) sW[nt] = __ldg(pSfW + nt * 8);
@@ -578,8 +613,8 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
       __syncwarp();
       if (lane == 0) mb_arrive(wEmpty + 8 * slot);
     }
-    uW += 4;
-    if (cb < 3) __syncthreads();
+    uW += 4 * NCB;
+    if (cb + NCB < 4) __syncthreads();
   }
 
   // 4) Epilogue: 0-conflict XOR-swizzled SMEM staging (overlaid on sLR) + norm + bias + optional keep + pair RMW
@@ -973,14 +1008,24 @@ static bool setDynSmem(K kernel, size_t bytes) {
   return true;
 }
 
+// two c blocks at once on the cards it was measured on (RTX PRO 4000, 70 SMs)
+static bool mxCb2() {
+  static const int sms = [] { int d = 0, v = 0; (void)(cudaGetDevice(&d)); (void)(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d)); return v; }();
+  return LF_OPM_CB2_SM12 && sms > 0 && sms < 114;
+}
+static int MX_NCB = 1;
+
 bool readyMx8() {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, opm12Mx8ProbeK) != cudaSuccess) { cudaGetLastError(); return false; }
   if (a.maxThreadsPerBlock != 32 || !hasTmaEncoder()) return false;
-  return setDynSmem(opmFusedMx8K<P16, false>, MX_SMEM) &&
-         setDynSmem(opmFusedMx8K<P16, true>, MX_SMEM) &&
-         setDynSmem(opmFusedMx8K<float, false>, MX_SMEM) &&
-         setDynSmem(opmFusedMx8K<float, true>, MX_SMEM);
+  auto all = [](auto ncb) {
+    constexpr int N = decltype(ncb)::value;
+    return setDynSmem(opmFusedMx8K<P16, false, N>, MxLay<N>::SMEM) && setDynSmem(opmFusedMx8K<P16, true, N>, MxLay<N>::SMEM) &&
+           setDynSmem(opmFusedMx8K<float, false, N>, MxLay<N>::SMEM) && setDynSmem(opmFusedMx8K<float, true, N>, MxLay<N>::SMEM);
+  };
+  if (mxCb2() && all(std::integral_constant<int, 2>{})) { MX_NCB = 2; return true; }
+  return all(std::integral_constant<int, 1>{});
 }
 
 bool readyH16() {
@@ -1015,18 +1060,18 @@ void runMx8(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t*
   opmPackLRMx8K<<<dim3(nI * 16, Sp >> 7), 256, 0, stream>>>(L, R, Lt8, sfL, Rt8, sfR, n, S, Sp, nI, nJ, ovf);
 
   CUtensorMap tmL{}, tmR{}, tmW{};
-  lf_tu::makeMap2D(&tmL, CU_TENSOR_MAP_DATA_TYPE_UINT8, Lt8, Sp, nLrows, (size_t)Sp, 64, 128, CU_TENSOR_MAP_SWIZZLE_64B);
+  lf_tu::makeMap2D(&tmL, CU_TENSOR_MAP_DATA_TYPE_UINT8, Lt8, Sp, nLrows, (size_t)Sp, 64, 128 * MX_NCB, CU_TENSOR_MAP_SWIZZLE_64B);
   lf_tu::makeMap2D(&tmR, CU_TENSOR_MAP_DATA_TYPE_UINT8, Rt8, Sp, nRrows, (size_t)Sp, 64, 128, CU_TENSOR_MAP_SWIZZLE_64B);
   lf_tu::makeMap2D(&tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, 1024, 128, 1024, 64, 128, CU_TENSOR_MAP_SWIZZLE_64B);
 
   const dim3 grid((unsigned)(nI * nJ));
-  if (pair16) {
-    if (after) opmFusedMx8K<P16, true><<<grid, 256, MX_SMEM, stream>>>(tmL, tmR, tmW, sfL, sfR, sfW, bias, norm, pair, keep, n, Sp, nI, nJ, ovf);
-    else       opmFusedMx8K<P16, false><<<grid, 256, MX_SMEM, stream>>>(tmL, tmR, tmW, sfL, sfR, sfW, bias, norm, pair, keep, n, Sp, nI, nJ, ovf);
-  } else {
-    if (after) opmFusedMx8K<float, true><<<grid, 256, MX_SMEM, stream>>>(tmL, tmR, tmW, sfL, sfR, sfW, bias, norm, pair, keep, n, Sp, nI, nJ, ovf);
-    else       opmFusedMx8K<float, false><<<grid, 256, MX_SMEM, stream>>>(tmL, tmR, tmW, sfL, sfR, sfW, bias, norm, pair, keep, n, Sp, nI, nJ, ovf);
-  }
+  auto go = [&](auto ncb, auto pt) {
+    constexpr int N = decltype(ncb)::value; using PT = decltype(pt);
+    if (after) opmFusedMx8K<PT, true, N><<<grid, 256, MxLay<N>::SMEM, stream>>>(tmL, tmR, tmW, sfL, sfR, sfW, bias, norm, pair, keep, n, Sp, nI, nJ, ovf);
+    else       opmFusedMx8K<PT, false, N><<<grid, 256, MxLay<N>::SMEM, stream>>>(tmL, tmR, tmW, sfL, sfR, sfW, bias, norm, pair, keep, n, Sp, nI, nJ, ovf);
+  };
+  auto tile = [&](auto ncb) { if (pair16) go(ncb, P16{}); else go(ncb, 0.f); };
+  if (MX_NCB == 2) tile(std::integral_constant<int, 2>{}); else tile(std::integral_constant<int, 1>{});
 }
 
 void runH16(bool pair16, const half* L, const half* R, half* lrBuf, const half* w16,

@@ -5980,6 +5980,7 @@ struct DiffusionFold {
   // GEMMs on the same rows as the whole table's, a body of the sampler's loop (or a host-driven step) at a time
   int preWin = 0, preCc = 0, preS = 0;
   int preWinWant = 0;      // (the sampler's loop: the steps one of its bodies takes)
+  int preWinAt = -1, preWinLv = 0;      // (a host-driven sampler's window: the levels its slots hold, preWinAt .. + preWinLv - 1)
   const half *preWn = nullptr, *preBn = nullptr, *preWr = nullptr, *preBr = nullptr;
   const half *preCn = nullptr, *preCondT = nullptr; const uint8_t* preCond8 = nullptr;
   half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
@@ -6390,10 +6391,23 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     // for that little (41 GB in use at 800 tokens on a 46 GB L40S - MAIZE; the byte count KITE's).
     const bool ltForm = preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0;
     const bool winForm = ltForm && Cc == Cs;
-    const int winLevels = std::min(S, std::max(1, f.preWinWant));
+    int winLevels = std::min(S, std::max(1, f.preWinWant));
 #ifndef LF_PREG_CAP
 #define LF_PREG_CAP 8
 #endif
+    // Where the host drives the steps a window was one level, and each step's two products read the 87 MB of weights again, on the
+    // small tiles cuBLASLt offers for so few rows. A small sm_120 card makes several levels at once, a window within 1 GiB: 16 levels
+    // at 200 tokens, 8 at 600, 4 at 1,000, 3 at 1,400.
+#ifndef LF_PREG_WIN12
+#define LF_PREG_WIN12 1      // 0: a level a step
+#endif
+    if (LF_PREG_WIN12 && winForm && !f.preWinWant && ccOf() == 120 && tri90::smCount() < 114) {
+      const size_t level = (size_t)n * (ldn + ldr) * 2;
+      const int w = std::min<int>(S, (int)std::min<size_t>(16, ((size_t)1 << 30) / level));
+      // (asked with what the lever below adds to its own question: a yes here that it answers no would lose the one level too)
+      if (w > 1 && roomFor((size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4 + othersReserved("diff.preGWin"),
+                           { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) winLevels = w;
+    }
     int win = winForm && winLevels < S && LF_PREG_CAP && bytes > cardBytes() / LF_PREG_CAP ? winLevels : 0;
     // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
     auto winBytes = [&](int w) { return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4; };
@@ -6509,7 +6523,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         }
         f.preNorm16Safe = norm16Safe; f.preRaw16Safe = raw16Safe;
         if (win) {
-          f.preWin = win; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
+          f.preWin = win; f.preWinAt = -1; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
           f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
           f.preCn = cn; f.preCnWin = scratch<half>("pre.cnWin", gRows * Cc);
           // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
@@ -6715,8 +6729,12 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
-    const size_t gSlot = f.preWin ? 0 : s;          // (a window: this step's level made now, into its first slot)
-    if (f.preWin && f.preG) preGFill(f, nullptr, (int)s, 1);
+    // (a window: this step's level and, where the host drives the steps, the ones after it, made when the window lacks it)
+    if (f.preWin && f.preG && (f.preWinWant || f.preWinAt < 0 || (int)s < f.preWinAt || (int)s >= f.preWinAt + f.preWinLv)) {
+      f.preWinAt = (int)s; f.preWinLv = f.preWinWant ? 1 : std::min(f.preWin, f.preS - (int)s);
+      preGFill(f, nullptr, (int)s, f.preWinLv);
+    }
+    const size_t gSlot = f.preWin ? s - f.preWinAt : s;
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
     float* dcSingle = scratch<float>("dc.single", nSingle);

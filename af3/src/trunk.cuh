@@ -2199,7 +2199,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
       const half* wp = Wh(w);
-      if (lnAttOut)
+      if (opmin::on8(Cm, O))
+        opmin::run8(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), lnAttOut, lnAttOut ? W(attLnScale) : nullptr,
+                    lnAttOut ? W(attLnOffset) : nullptr, wp, wp + (size_t)Cm * O, t.msaMask, L, R, rows);
+      else if (lnAttOut)
         gopm8::runPlainDual(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                             lnAttOut, W(attLnScale), W(attLnOffset), wp, wp + (size_t)Cm * O, t.msaMask, L, R, rows);
       else
@@ -3402,7 +3405,7 @@ void msaBlock(Trunk& t, int k, bool last) {
       const bool biasFused16 = biasFusedShape && (LF_OPM90_BIAS >= 1);
       const bool willOpm8 = opm8On && t.S > OPM_SHALLOW && (noBias || biasFused8) && gopm8::hasPlain8(t.Cm, Oopm, false);
       opm8FuseLast = last && msaLastLnOpt && willOpm8;
-      opm16Fuse = hopperKernels() && opm16FuseOn && !willOpm8 && (noBias || biasFused16) && gopm8::hasPlain(t.Cm, Oopm);
+      opm16Fuse = (hopperKernels() || opmin::on8(t.Cm, Oopm)) && opm16FuseOn && !willOpm8 && (noBias || biasFused16) && gopm8::hasPlain(t.Cm, Oopm);
       opm8Dual = !last && willOpm8 && gopm8::hasDual8(t.Cm, 128);
       static const int msa8Env = 3;
       const bool willMsa8Ln = !last && t.Cm == 192 && !M.flag("trunk.dialect.chaiMsaFeatures") && ccMajor() >= 8 &&

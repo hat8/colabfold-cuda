@@ -14,6 +14,9 @@
 #ifndef LF_OPM_H16_SM12   // its 16-bit form (--no-fp8 --approx): slower than what it replaces at 1,000 tokens and above
 #define LF_OPM_H16_SM12 0
 #endif
+#ifndef LF_OPM_CB2_SM12   // two c blocks of the left operand in a tile on a card under 114 SMs (same bytes); 0: one
+#define LF_OPM_CB2_SM12 1
+#endif
 #if LF_OPM_FUSED_SM12
 #include <cstdint>
 #include <cstddef>
