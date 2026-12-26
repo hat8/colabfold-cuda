@@ -2472,6 +2472,7 @@ struct FuseTin16 {
   int L = 0, Lp = 0;
   bool out8 = false;
   uint8_t *a8 = nullptr, *b8 = nullptr;
+  bool use3wg = false;           // (packedWin holds packed4iFolded64's order, for toutgtin3wg.cuh)
 };
 inline LF_TLS FuseTin16 FUSE_TIN16;
 
@@ -2496,6 +2497,30 @@ struct ParamsTT16 {
   uint16_t *a, *b;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
   uint32_t bfMask = 0xffffffffu;
+};
+
+// the same on three consumer warpgroups (toutgtin3wg.cuh), 132 SMs or more. OpenBind-0 trunk, H100: --no-fp8 -1.0 to -2.0% at 512 to
+// 1,400 tokens; --no-fp8 --approx level at 512, -0.4 to -0.9% from 600
+#ifndef LF_TT16_3WG
+#define LF_TT16_3WG 1
+#endif
+#ifndef LF_TT16_3WG_MIN
+#define LF_TT16_3WG_MIN 512
+#endif
+struct LayTT16_3 {
+  static constexpr int R = 3;
+  static constexpr int F_O    = 229376;            // 1,024 (128 f32 sOb + 64 u32 sGb; slabs/weights/Win ring offsets at kernel top)
+  static constexpr int BAR_O  = 230400;            // 15 mbarriers = 120 B (<= 160 B before SMEM)
+  static constexpr int SMEM   = 230560;            // <= 232,448
+  static constexpr int NTHR   = (R + 1) * 128;
+};
+static_assert(LayTT16_3::SMEM <= 232448, "toutgTin90K16_3WG shared memory");
+
+struct ParamsTT16_3 {
+  CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;
+  const float *ob, *gb, *mask;
+  int L, Lp, tilesRow, tiles;
+  uint32_t bfMask = 0xffffffffu;   // (--approx: as ParamsTT16)
 };
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
@@ -3255,9 +3280,15 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 }
 #else
 void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8 = false);
+void tu_launchToutTin16_3(const ParamsTT16_3& p, unsigned grid, cudaStream_t stream, bool usePdl);
 #endif
 
 #if !defined(LF_TOUT90_TU)
+// the three-warpgroup form takes whole 64-column tiles: a narrow last column (1 to 16) keeps the edge tiles
+inline bool tt16ThreeWg(int L, int Lp) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_TT16_3WG && sms >= 132 && L >= LF_TT16_3WG_MIN && !((L % 64) >= 1 && (L % 64) <= 16) && (L + 63) / 64 == (Lp + 63) / 64;
+}
 inline bool canFuseTin16(int L, int Lp) {
   static const bool hopper = hopperKernels();
   return hopper && FUSE_TIN16.want && FUSE_TIN16.L == L && FUSE_TIN16.Lp == Lp && L >= h90TriMin() && (Lp % 16) == 0;
@@ -3270,6 +3301,32 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   if (!canFuseTin16(L, Lp)) return false;
   if (out8 ? (!FUSE_TIN16.a8 || !FUSE_TIN16.b8) : (!FUSE_TIN16.a16 || !FUSE_TIN16.b16)) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
+  if (FUSE_TIN16.use3wg) {
+    const Folded fo = foldLn(Wout, gc, bc, ob), fg = foldLn(Wg, gi, bi, gb);
+    ParamsTT16_3 p{};
+    p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                         { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mp    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
+                         { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    auto weight = [&](const half* w, int rows) {
+      return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, { (uint64_t)C, (uint64_t)rows, 1 }, { (uint64_t)C * 2, (uint64_t)rows * C * 2 },
+                        { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    };
+    p.mwo = weight(fo.w, C); p.mwg = weight(fg.w, C); p.mwin = weight(FUSE_TIN16.packedWin, 512);
+    p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.a16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                      { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                      { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask;
+    p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = L * p.tilesRow;
+    p.bfMask = lfmath::allowApprox() ? 0xfffcfffcu : 0xffffffffu;
+    static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+    tu_launchToutTin16_3(p, (unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms), STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
+    FUSE_TIN16.done = true;
+    return true;
+  }
+#endif
   const bool useEdge = (L % 64) >= 1 && (L % 64) <= 16;
   ParamsTT16 p{};
   p.mprod  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },

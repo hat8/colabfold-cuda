@@ -4050,11 +4050,19 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #else
         constexpr bool toutFold = false;
 #endif
-        const half* win = toutFold
+#if defined(LF_AF3_MAIN_TU)
+        const bool three = toutFold && tout90::tt16ThreeWg(n, np8);
+#else
+        constexpr bool three = false;
+#endif
+        const half* win = three
+            ? tin90::packed4iFolded64<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate"), W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"))
+            : toutFold
             ? tin90::packed4iFolded(Wh(inPre + ".projection"), Wh(inPre + ".gate"), W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"))
             : tin90::packed4<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate"));
         tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
                                MASK_ALL_ONES ? nullptr : mask, win, nullptr, nullptr, n, np8 };
+        tout90::FUSE_TIN16.use3wg = three;
       }
     }
     static const bool toutTin8On = true;

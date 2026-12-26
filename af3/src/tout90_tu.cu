@@ -63,6 +63,7 @@ TR90_DEVI void mma136e8(float (&d)[68], const uint32_t (&a)[4], uint32_t lo, uin
 
 namespace tout90 {
 #include "touttin90h.cuh"
+#include "toutgtin3wg.cuh"
 }
 
 namespace tout90 {
@@ -252,6 +253,17 @@ void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned g
       lf_tu::launchPdl((toutgTin90K16<false, false>), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
     }
   }
+}
+
+void tu_launchToutTin16_3(const ParamsTT16_3& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  using LY = LayTT16_3;
+  auto go = [&](auto kern, bool& a, const char* name) {
+    lf_tu::setSmemOnce(kern, a, (size_t)LY::SMEM, name);
+    lf_tu::launchPdl(kern, dim3(grid), dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
+  };
+  static const bool hacc = haccAllowed();
+  if (hacc) { static LF_TLS bool a = false; go(toutgTin90K16_3WG<true>, a, "tout90::toutgTin90K16_3WG<H>"); }
+  else      { static LF_TLS bool a = false; go(toutgTin90K16_3WG<false>, a, "tout90::toutgTin90K16_3WG"); }
 }
 
 void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl) {
