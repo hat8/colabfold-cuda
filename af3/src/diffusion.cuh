@@ -1363,6 +1363,13 @@ static __device__ __forceinline__ uint32_t gaaSigmH2(uint32_t u) {
   asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tu) : "r"(xu));
   const __half2 r = __hfma2(*reinterpret_cast<const __half2*>(&tu), half_, half_);
   return *reinterpret_cast<const uint32_t*>(&r);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+  // (Volta: neither tanh.approx width exists there - it arrived with sm_75 - so the pair is decoded and the
+  // exp-and-reciprocal sigmoid sigmH uses on this card is applied to each half; the two forms above and below
+  // are untouched)
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u));
+  const __half2 g = __floats2half2_rn(1.f / (1.f + __expf(-f.x)), 1.f / (1.f + __expf(-f.y)));
+  return *reinterpret_cast<const uint32_t*>(&g);
 #else
   const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u));
   float t0, t1;

@@ -868,11 +868,20 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
 #else
   const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
   auto sg2 = [](half2 x) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // (Volta: tanh.approx has no width there - it arrived with sm_75 - so the gate pair is decoded, the
+    // exp-and-reciprocal sigmoid sigmH already uses on this card is applied to each half, and the two are
+    // packed back. The f16x2 form below is untouched for every card that has it.)
+    const float2 f = __half22float2(x);
+    const __half2 g = __floats2half2_rn(1.f / (1.f + __expf(-f.x)), 1.f / (1.f + __expf(-f.y)));
+    return *reinterpret_cast<const uint32_t*>(&g);
+#else
     uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
     asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
     asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
     return r;
+#endif
   };
 #pragma unroll
   for (int et = 0; et < D / 8; ++et) {
@@ -1055,11 +1064,20 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
   auto sg2 = [](half2 x) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // (Volta: tanh.approx has no width there - it arrived with sm_75 - so the gate pair is decoded, the
+    // exp-and-reciprocal sigmoid sigmH already uses on this card is applied to each half, and the two are
+    // packed back. The f16x2 form below is untouched for every card that has it.)
+    const float2 f = __half22float2(x);
+    const __half2 g = __floats2half2_rn(1.f / (1.f + __expf(-f.x)), 1.f / (1.f + __expf(-f.y)));
+    return *reinterpret_cast<const uint32_t*>(&g);
+#else
     uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
     asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
     asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
     return r;
+#endif
   };
 #pragma unroll
   for (int et = 0; et < D / 8; ++et) {
@@ -1219,9 +1237,20 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
     }
   }
   auto ex2_h2 = [](uint32_t x) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // (Volta has no ex2.approx.f16x2, but MUFU's f32 form is native on it - decode the pair, two f32
+    // approximations, repack: the same two exponentials, at the f32 approximation the f16 form is built on)
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&x));
+    float a, b;
+    asm("ex2.approx.f32 %0, %1;\n" : "=f"(a) : "f"(f.x));
+    asm("ex2.approx.f32 %0, %1;\n" : "=f"(b) : "f"(f.y));
+    const __half2 g = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&g);
+#else
     uint32_t r;
     asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x));
     return r;
+#endif
   };
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
   float o[D / 8][4] = {};
@@ -1344,11 +1373,20 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
   auto sg2 = [](half2 x) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // (Volta: tanh.approx has no width there - it arrived with sm_75 - so the gate pair is decoded, the
+    // exp-and-reciprocal sigmoid sigmH already uses on this card is applied to each half, and the two are
+    // packed back. The f16x2 form below is untouched for every card that has it.)
+    const float2 f = __half22float2(x);
+    const __half2 g = __floats2half2_rn(1.f / (1.f + __expf(-f.x)), 1.f / (1.f + __expf(-f.y)));
+    return *reinterpret_cast<const uint32_t*>(&g);
+#else
     uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
     asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
     asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
     return r;
+#endif
   };
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if constexpr (VEC) {
@@ -1472,9 +1510,20 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
   }
   auto toH2 = [](uint32_t u) -> __half2 { __half2 r; memcpy(&r, &u, 4); return r; };
   auto ex2_h2 = [](uint32_t x) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // (Volta has no ex2.approx.f16x2, but MUFU's f32 form is native on it - decode the pair, two f32
+    // approximations, repack: the same two exponentials, at the f32 approximation the f16 form is built on)
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&x));
+    float a, b;
+    asm("ex2.approx.f32 %0, %1;\n" : "=f"(a) : "f"(f.x));
+    asm("ex2.approx.f32 %0, %1;\n" : "=f"(b) : "f"(f.y));
+    const __half2 g = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&g);
+#else
     uint32_t r;
     asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x));
     return r;
+#endif
   };
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
   float o[D / 8][4] = {};
@@ -1540,11 +1589,20 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
   auto sg2 = [](half2 x) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // (Volta: tanh.approx has no width there - it arrived with sm_75 - so the gate pair is decoded, the
+    // exp-and-reciprocal sigmoid sigmH already uses on this card is applied to each half, and the two are
+    // packed back. The f16x2 form below is untouched for every card that has it.)
+    const float2 f = __half22float2(x);
+    const __half2 g = __floats2half2_rn(1.f / (1.f + __expf(-f.x)), 1.f / (1.f + __expf(-f.y)));
+    return *reinterpret_cast<const uint32_t*>(&g);
+#else
     uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
     asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
     asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
     return r;
+#endif
   };
 #pragma unroll
   for (int et = 0; et < D / 8; ++et) {

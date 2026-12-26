@@ -411,7 +411,8 @@ __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Woutt, const T2* __restrict__ t2,
-    float* __restrict__ pair, int L, int Lp, const float* __restrict__ ob = nullptr, RectMap rm = {}, int K = C) {   // ob: AF2's output bias
+    float* __restrict__ pair, int L, int Lp, const float* __restrict__ ob = nullptr, RectMap rm = {}, int K = C,
+    bool m8tile = false) {   // ob: AF2's output bias; K: live output columns (LIVE only, else C); m8tile: Woutt is laid [col][k] by tileRowsM8
   // Woutt: Wout's NC-column tiles (tileColumns), the stages unpadded and swizzled (stageSw)
   // VEC (a 16-bit product into a 16-bit tile - ESMFold2's and protenix2's bf16): the block's rows are the
   // PADDED pair space, so eight consecutive rows are 16 contiguous, aligned bytes of a channel and the tile
@@ -420,6 +421,12 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   constexpr bool VEC = sizeof(TT) == 2 && sizeof(TP) == 2;
   static_assert(!VEC || std::is_same_v<TT, TP>, "the tile takes the product's bytes as they are");
   static_assert(!LIVE || VEC, "LIVE dead-plane skipping uses VEC (16-bit product)");
+  // M8T: the arm Volta's m8n8k4 takes (AF2's pair track: 64 channels, a float product, the output bias). Its
+  // tile is laid [col][k] by tileRowsM8, which is why it is a template-level fact and not a runtime one.
+  constexpr bool M8T = C == 64 && sizeof(TP) == 4 && BIAS;
+  // (the m8 arm walks all KS planes - its qm8 repack and its weight read stop at the tile's C - so it cannot run a
+  // LIVE form, and it does not have to: the two want products of different widths)
+  static_assert(!(M8T && LIVE), "the m8 tile takes a 4-byte product; LIVE only exists for the 16-bit one");
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + (VEC ? 8 : 0), KS = C / 16;
   const int kLim = LIVE ? K : C;
   const int ksLim = LIVE ? (K >> 4) : KS;
@@ -699,9 +706,37 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     }
     if constexpr (C == 512) __syncwarp();
   }
+#if LF_M8N8K4
+  // Volta's A fragments: a 16-k group of xa (a0 row g, a1 row g+8, a2 row g at k+8, a3 row g+8 at k+8) is
+  // four 4-k chunks of m8n8k4, which register of which lane each needs being decided by the DESTINATION's row
+  // - so compile-time shuffles, exactly as the D-32 column attention builds Q (flash.cuh). A does not depend
+  // on the output chunk, so this happens once.
+  uint32_t qm8[M8T ? KS * 4 : 1][2] = {};
+  const int mrb8 = (lane >> 2) & 1, Lb8 = ((lane & 3) << 2) | ((lane >> 4) << 4);
+  const int dcol8 = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+  if constexpr (M8T) {
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      const uint32_t p4[4] = {xa[ks][0], xa[ks][1], xa[ks][2], xa[ks][3]};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int kb = ks * 4 + j, r = (j >> 1) * 2, ta = (2 * j) & 3, tb = (ta + 1) & 3;
+        uint32_t lo = __shfl_sync(~0u, p4[r], Lb8 | ta), hi = __shfl_sync(~0u, p4[r + 1], Lb8 | ta);
+        qm8[kb][0] = mrb8 ? hi : lo;
+        lo = __shfl_sync(~0u, p4[r], Lb8 | tb); hi = __shfl_sync(~0u, p4[r + 1], Lb8 | tb);
+        qm8[kb][1] = mrb8 ? hi : lo;
+      }
+    }
+  }
+#endif
   __syncthreads();                                            // Ps is dead from here: the weight stages take it
   constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
-  const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8, sw0 = stageSw<NC>(k0, c0_);
+  const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8;
+  // the m8 tile is already laid out the way its read wants it (tileRowsM8), so its stage copies identically -
+  // the piece arithmetic below is the same either way, only this base offset differs. m8tile (the runtime flag that
+  // travels with the tile) is part of the test: the staging must follow whichever READER runs, and the reader is
+  // chosen by m8tile, not by the compile-time M8T - else a false flag identity-copies into a swizzled read.
+  const int sw0 = (LF_M8N8K4 && M8T && m8tile) ? (int)threadIdx.x * 8 : stageSw<NC>(k0, c0_);
   auto stage = [&](int n, int st, auto&& op) {
     half* w = Ws(st) + sw0;
     const half* s = Woutt + ((size_t)n * C + k0) * NC + c0_;
@@ -838,6 +873,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     float acc[NC / 8][4] = {};
     constexpr int N2 = NC / 16, STEPS = KS * N2;
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+#if LF_M8N8K4
+    auto gemmGeneric = [&]() {          // (a callable only where the m8 arm exists, so that arm replaces it: wrapping the
+                                        // body costs the LIVE forms their scheduling elsewhere - 22 of 108 instances at sm_80)
     if constexpr (C == 512 && N2 == 1) {
       uint32_t f0, f1, f2, f3;
       uint32_t fb[4];
@@ -869,6 +907,68 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
         mma16816(acc[2 * n2 + 1], xa[ks], fb[cur][2], fb[cur][3]);
       }
     }
+    };
+    if constexpr (M8T) {
+      // m8tile rides WITH the tile: fast.cuh lays Wout [col][k] and passes the flag down, so this arm and the prepack
+      // cannot disagree. (A runtime flag and not a compile-time one, because the host took the old [k][NC] tile through
+      // the wtIn path while this arm read [col][k]: the fold came out 0.24 A off with pLDDT +0.21 - wrong, not better.)
+      if (m8tile) {
+        // B out of the [col][k] stage: a lane holds one output column (dcol8, two lanes a column - the m8n8k4
+        // operand's redundancy) and reads its four contiguous k as one 8-byte word. D comes back as a 16x16 grid
+        // per 16-column group, so NC 32 is two accumulators, retiled onto the m16n8k16 layout afterwards.
+        float d8[NC / 16][8] = {};
+#pragma unroll
+        for (int n2 = 0; n2 < NC / 16; ++n2) {
+          const int col = dcol8 + 16 * n2;
+#pragma unroll
+          for (int kb = 0; kb < KS * 4; ++kb) {
+            const uint2 bb = *reinterpret_cast<const uint2*>(w + (size_t)col * C + (((kb ^ ((col >> 2) & 3)) << 2)));
+            mmaM8N8K4(d8[n2], qm8[kb][0], qm8[kb][1], bb.x, bb.y);
+          }
+        }
+#pragma unroll
+        for (int n2 = 0; n2 < NC / 16; ++n2) { m8Retile(d8[n2], 0, acc[2 * n2]); m8Retile(d8[n2], 1, acc[2 * n2 + 1]); }
+      } else {
+        gemmGeneric();
+      }
+    } else {
+      gemmGeneric();
+    }
+#else
+    // the same body, written out: this is what faster compiles, and the wrapper above is what made 22 of the 108
+    // instantiations assemble differently at sm_80 (2,488 instructions against 2,560 on the 256-channel LIVE form)
+    if constexpr (C == 512 && N2 == 1) {
+      uint32_t f0, f1, f2, f3;
+      uint32_t fb[4];
+      ldsm4t(fb, w + stageSw<NC>(kl, cl));
+      f0 = fb[0]; f1 = fb[1]; f2 = fb[2]; f3 = fb[3];
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+        if constexpr (LIVE) { if (ks >= ksLim) break; }
+        mma16816(acc[0], xa[ks], f0, f1);
+        if (ks + 1 < ksLim) {
+          ldsm4t(fb, w + stageSw<NC>((ks + 1) * 16 + kl, cl));
+          f0 = fb[0]; f1 = fb[1];
+        }
+        mma16816(acc[1], xa[ks], f2, f3);
+        f2 = fb[2]; f3 = fb[3];
+      }
+    } else {
+      uint32_t fb[2][4];
+      ldsm4t(fb[0], w + stageSw<NC>(kl, cl));
+#pragma unroll
+      for (int s = 0; s < STEPS; ++s) {
+        if constexpr (LIVE) { if (s >= ksLim * N2) break; }
+        const int cur = s & 1, ks = s / N2, n2 = s % N2;
+        if (s + 1 < ksLim * N2) {
+          const int nks = (s + 1) / N2, nn2 = (s + 1) % N2;
+          ldsm4t(fb[cur ^ 1], w + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl));
+        }
+        mma16816(acc[2 * n2], xa[ks], fb[cur][0], fb[cur][1]);
+        mma16816(acc[2 * n2 + 1], xa[ks], fb[cur][2], fb[cur][3]);
+      }
+    }
+#endif
 #pragma unroll
     for (int nt = 0; nt < NC / 8; ++nt) {
       int c = nt * 8 + tig * 2;
@@ -951,7 +1051,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 64 && WARPS == 4 &
 triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
     TA* __restrict__ a, TA* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs,
-    const float* __restrict__ bias = nullptr, RectMap rm = {}) {
+    const float* __restrict__ bias = nullptr, RectMap rm = {}, bool m8tile = false) {   // m8tile: Wt is [col][k]
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
@@ -966,6 +1066,9 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
   // both are conflict-free - 87.9 -> 84.7 ms of ESMFold2's 5CAJ trunk, byte-identical
   static_assert(MT == 1 || XROUNDS == 1 || XROUNDS == MT, "row tiles a warp, or rounds");
   constexpr int NC = 16, CH = NC / 2, R = 16 * WARPS * MT, NTH = 32 * WARPS, LDX = C + 8, LDW = NC, KS = C / 16, LDT = R + 8;
+  // M8T: the arm Volta's m8n8k4 takes - AF2's 64-channel half-weight projection with its biases. Its weights are
+  // laid [col][k] per stage by tileTriInM8, and m8tile (a runtime flag that travels with the tile) says so.
+  constexpr bool M8T = C == 64 && sizeof(TA) == 2 && BIAS;
   auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
   constexpr size_t STAGE = (size_t)2 * C * LDW * 2;
   // (the stages and the a/b staging take the rows' memory once the rows are fragments: the launch gives the
@@ -999,7 +1102,11 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
   const int steps = nAb + (t2 ? C / NC / 2 : 0);                          // (no t2: the gating linear skipped)
   auto stepOf = [&](int i) { return i < nAb ? ab0 + i : abSteps + (i - nAb); };   // (the weight tiles' step)
   constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
-  const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8, sw0 = sw(k0, c0_);
+  const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8;
+  // the m8 tile is already laid out the way its read wants it (tileTriInM8), so its stage copies identically - and
+  // m8tile rides the test for the same reason as triOut256K's: the reader is chosen by the runtime flag, so the
+  // staging has to be too
+  const int sw0 = (LF_M8N8K4 && M8T && m8tile) ? (int)threadIdx.x * 8 : sw(k0, c0_);
   // step j's two weight tiles, each 16-byte piece handed to op(index, its place in stage st, its source)
   auto stage = [&](int j, int st, auto&& op) {
     half *w0 = W0(st) + sw0, *w1 = W1(st) + sw0;
@@ -1083,6 +1190,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     // each k step's weight fragment loaded ahead of the previous half-step's MMAs (8 regs instead of 16,
     // keeping 4-warp MT=2 at C=128 and 16-warp XROUNDS=8 at C=256 inside 128 registers); each sum's k order unchanged
+    auto gemmGeneric16 = [&]() {
     uint32_t f0[4], f1[4];
     ldsm4t(f0, w0 + sw(kl, cl));
 #pragma unroll
@@ -1094,6 +1202,57 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) { mma16816(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma16816(q[mt][1], xa[mt][ks], f1[2], f1[3]); }
     }
+    };
+#if LF_M8N8K4
+    if constexpr (M8T) {
+      // m8tile rides WITH the tile (fast.cuh's prepack says which layout it wrote), so this arm and the prepack
+      // cannot disagree - the lesson the C 64 float arm's 0.24 A was paid for.
+      if (m8tile) {
+        // BOTH B streams out of their [col][k] stages, one 8-byte read a lane each; A off the 16-k group xa holds,
+        // through the same compile-time shuffles the other Volta arms use; each plane is one 16x16 grid that
+        // m8Retile puts back on p/q, leaving the epilogue (a/b, and t2's half or e4m3 path) untouched
+        float d8p[MT][8] = {}, d8q[MT][8] = {};
+        const int mrbq = (lane >> 2) & 1, Lbq = ((lane & 3) << 2) | ((lane >> 4) << 4);
+        const int dcolq = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+        const int dqOff = (dcolq >> 2) & 3;
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            uint32_t q4[4][2];
+            const uint32_t p4[4] = {xa[mt][ks][0], xa[mt][ks][1], xa[mt][ks][2], xa[mt][ks][3]};
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {
+              const int r = (jb >> 1) * 2, ta_ = (2 * jb) & 3, tb_ = (ta_ + 1) & 3;
+              uint32_t lo = __shfl_sync(~0u, p4[r], Lbq | ta_), hi = __shfl_sync(~0u, p4[r + 1], Lbq | ta_);
+              q4[jb][0] = mrbq ? hi : lo;
+              lo = __shfl_sync(~0u, p4[r], Lbq | tb_); hi = __shfl_sync(~0u, p4[r + 1], Lbq | tb_);
+              q4[jb][1] = mrbq ? hi : lo;
+            }
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {
+              const int kb = ks * 4 + jb, off = (kb ^ dqOff) << 2;
+              const uint2 b0 = *reinterpret_cast<const uint2*>(w0 + (size_t)dcolq * C + off);
+              mmaM8N8K4(d8p[mt], q4[jb][0], q4[jb][1], b0.x, b0.y);
+              const uint2 b1 = *reinterpret_cast<const uint2*>(w1 + (size_t)dcolq * C + off);
+              mmaM8N8K4(d8q[mt], q4[jb][0], q4[jb][1], b1.x, b1.y);
+            }
+          }
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          m8Retile(d8p[mt], 0, p[mt][0]); m8Retile(d8p[mt], 1, p[mt][1]);
+          m8Retile(d8q[mt], 0, q[mt][0]); m8Retile(d8q[mt], 1, q[mt][1]);
+        }
+      } else {
+        gemmGeneric16();
+      }
+    } else {
+      gemmGeneric16();
+    }
+#else
+    gemmGeneric16();
+#endif
     if constexpr (BIAS) {
 #pragma unroll
       for (int nt = 0; nt < NC / 8; ++nt) {
@@ -1489,7 +1648,31 @@ __global__ void __launch_bounds__(RW * SETS * 32, 1) triOutWK(const TP* __restri
   }
 }
 
-inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
+// Volta's m8n8k4 takes its B operand as four CONTIGUOUS k of one output column, which a [k][NC] tile cannot
+// give (four rows, a stride apart) - so on a V100 the output projection's weights are laid [col][k] per
+// stage instead, the 4-k groups XOR'd by the column so that a lane's 8-byte read does not land whole on one
+// bank pair. The stage then copies the chunk identically (no swizzle at staging, unlike stageSw's [k][NC])
+// and the kernel's read is one uint2 a fragment.
+// (The alternative - four ld.shared.u16 out of the [k][NC] tile - costs what the emulated ldmatrix costs,
+// 4 shuffles + 4 loads per four fragments: a wash, which is not what this port is for.)
+__global__ void tileRowsM8K(const half* __restrict__ W, int K, int col0, int cols, int NC, int ld,
+                            half* __restrict__ out) {
+  size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;      // one (stage, column, 4-k group)
+  if (e >= (size_t)K * cols) return;
+  const int kb = (int)((e % (size_t)K) >> 2);
+  const size_t rest = e / (size_t)K;
+  const int col = (int)(rest % (size_t)cols), colL = col % NC, n = col / NC;
+  // the destination group: a stage is [column][k], its k read four at a time, the group XOR'd by the column
+  half* d = out + (size_t)n * K * NC + (size_t)colL * K + (((kb ^ ((colL >> 2) & 3)) << 2));
+  const half* s = W + (size_t)(4 * kb) * ld + col0 + col;
+  d[0] = s[0]; d[1] = s[ld]; d[2] = s[2 * ld]; d[3] = s[3 * ld];
+}
+inline void tileRowsM8(const half* W, int K, int ld, int col0, int cols, int NC, half* out) {
+  size_t n4 = (size_t)K * cols / 4;
+  tileRowsM8K<<<(unsigned)((n4 + 255) / 256), 256, 0, STREAM>>>(W, K, col0, cols, NC, ld, out);
+}
+
+inline const half* triangleOutTiles(const half* Wout, int C, int NC, bool m8 = false) {
   static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
   static LF_TLS bool hooked = false;
@@ -1497,7 +1680,8 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
     FORGET_HOOKS.push_back([] { for (half* p : chunks) CK(cudaFreeAsync(p, STREAM)); chunks.clear(); tiles.clear(); used = have = 0; });
     hooked = true;
   }
-  auto it = tiles.find({Wout, NC});
+  const int key = NC | (m8 ? 0x100 : 0);          // the m8 layout is a different tile of the same bytes
+  auto it = tiles.find({Wout, key});
   if (it != tiles.end()) return it->second;
   size_t n = ((size_t)C * C + 127) / 128 * 128;
   if (used + n > have) {
@@ -1505,8 +1689,9 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
     chunks.push_back(poolAllocT<half>(have)); used = 0;
   }
   half* out = chunks.back() + used; used += n;
-  tileColumns(Wout, C, C, 0, C, NC, out);
-  return tiles[{Wout, NC}] = out;
+  if (m8) tileRowsM8(Wout, C, C, 0, C, NC, out);
+  else tileColumns(Wout, C, C, 0, C, NC, out);
+  return tiles[{Wout, key}] = out;
 }
 
 #include "trouti8.cuh"        // (--fp8 on an Ampere card, 256 to 512 channels: the INT8 tensor cores)
@@ -1526,7 +1711,8 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
 // stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
 template <int C, int WARPS, class TP = float, class T2 = half, int NCO = 16>
 void triangleOutRun(const TP* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair,
-                    int L, int Lp, const float* ob = nullptr, RectMap rm = {}, const half* wtIn = nullptr, bool tc = true, int K = C) {
+                    int L, int Lp, const float* ob = nullptr, RectMap rm = {}, const half* wtIn = nullptr, bool tc = true,
+                    int K = C, bool wtM8 = false) {   // K: live output columns (LIVE only, else C); wtM8: the wtIn tile is the m8 [col][k] layout (fast.cuh's prepack says so)
   // (a B200: pair_tc5.cuh; tc false: the mma.sync forms there too - test_pair_tc5 compares the two)
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
@@ -1596,7 +1782,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           }
           if (ptxL >= 80 && fitsSmem(bytes)) {
             kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K);
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K, false);
             return;
           }
         }
@@ -1614,7 +1800,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
       if (!useLive && ptx >= 80 && fitsSmem(bytes)) {
         if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
         kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C, false);
         return;
       }
     }
@@ -1639,7 +1825,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           }
           if (ptxL >= 80 && fitsSmem(bytes)) {
             kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K);
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K, false);
             return;
           }
         }
@@ -1655,7 +1841,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
       if (!useLive && ptx >= 80 && fitsSmem(bytes)) {
         if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
         kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C, false);
         return;
       }
     }
@@ -1685,7 +1871,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
               }
               if (ptxHiL >= 80 && fitsSmem(bytes)) {
                 kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-                  prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K);
+                  prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K, false);
                 return;
               }
             }
@@ -1701,7 +1887,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           if (!useLive && ptxHi >= 80 && fitsSmem(bytes)) {
             if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
             kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C, false);
             return;
           }
         }
@@ -1719,7 +1905,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           }
           if (ptxLoL >= 80 && fitsSmem(bytes)) {
             kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K);
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K, false);
             return;
           }
         }
@@ -1735,14 +1921,21 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
       if (!useLive && ptxLo >= 80 && fitsSmem(bytes)) {
         if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
         kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C, false);
         return;
       }
     }
   }
 #endif
   size_t P = (size_t)L * L;
-  const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16);
+  // Volta: triangleOutK's m8 arm reads the tile lane a column of, so the tile is laid [col][k] (tileRowsM8).
+  // Only the C 64 float+bias arm takes it (that is AF2's pair track); every other shape keeps tileColumns.
+  // The flag is decided once and then travels WITH the tile: a wtIn tile came from fast.cuh's prepack, which knows
+  // which layout it wrote, and the kernel is told the same bool. (It used to be "compile-time in the kernel,
+  // !wtIn on the host", and AF2 passes wtIn - so the two disagreed and the fold was 0.24 A wrong.)
+  constexpr bool M8T = C == 64 && sizeof(TP) == 4;
+  const bool m8t = M8T && ob != nullptr && m8Runnable() && (wtIn ? wtM8 : true);
+  const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16, m8t);
   if constexpr (C <= 128) {
     if (ob) {
       if constexpr (std::is_same_v<TP, __nv_bfloat16>)
@@ -1756,7 +1949,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           static LF_TLS bool attr = false;
           if (!attr) { smemAttr((triangleOutK<C, WARPS, float, 32, TP, true, PT>), (int)smem); attr = true; }
           triangleOutK<C, WARPS, float, 32, TP, true, PT><<<(unsigned)((P + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-            prod, sc, of, wt, t2, pair, L, Lp, ob));
+            prod, sc, of, wt, t2, pair, L, Lp, ob, rm, m8t));
       } else {
         // ...or a bf16 product (AF2's streaming triangle on an A100, as AF3's: its narrow path's product is bf16 too) - the
         // bf16 tile at 16-column stages, the bias in the same epilogue
@@ -1786,11 +1979,11 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         if (PAIR16) {
           static LF_TLS bool attrL16 = false;
           if (!attrL16) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, P16, MB, T2, false, true>), (int)smem); attrL16 = true; }
-          triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, P16, MB, T2, false, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm, K);
+          triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, P16, MB, T2, false, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm, K, m8t);
         } else {
           static LF_TLS bool attrL32 = false;
           if (!attrL32) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, float, MB, T2, false, true>), (int)smem); attrL32 = true; }
-          triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, float, MB, T2, false, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm, K);
+          triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, float, MB, T2, false, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm, K, m8t);
         }
         return;
       }

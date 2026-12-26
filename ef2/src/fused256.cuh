@@ -68,7 +68,7 @@ void triangleOut(const TP* prod, const float* sc, const float* of, const half* W
           if (ptx >= 80) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
         }
         if (ptx >= 80) {
-          kern<<<(unsigned)((plane + 63) / 64), 128, bytes, STREAM>>>(prod, sc, of, triangleOutTiles(Wout, 256, 32), t2, pair, L, Lp, nullptr, rm, 256);
+          kern<<<(unsigned)((plane + 63) / 64), 128, bytes, STREAM>>>(prod, sc, of, triangleOutTiles(Wout, 256, 32), t2, pair, L, Lp, nullptr, rm, 256, false);
           return;
         }
       }
