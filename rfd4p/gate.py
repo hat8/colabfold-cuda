@@ -29,6 +29,7 @@ The weights are nvidia/RFD4-Proteina's (BSD 3-Clause, the Institute for Protein 
 them: rfd4p.int8.bin.zst and config.json, read from --weights=<dir>, else fetched (cpp/featurise/fetch-weights rfd4p)
 into ~/.cache/localfold/af3am-rfd4p.
 """
+from decimal import Decimal
 import glob
 import json
 import math
@@ -137,7 +138,7 @@ def job_path(job):
 def design_outputs(out):
     """Return this case's own numbered structure outputs (out plus out's stem_* siblings)."""
     stem, ext = os.path.splitext(out)
-    return sorted(([out] if os.path.isfile(out) else []) + glob.glob(f"{stem}_*{ext}"))
+    return sorted(([out] if os.path.isfile(out) else []) + glob.glob(f"{glob.escape(stem)}_*{glob.escape(ext)}"))
 
 
 def cleanup_outputs(out, metrics=None):
@@ -145,7 +146,7 @@ def cleanup_outputs(out, metrics=None):
     targets = design_outputs(out)
     if metrics:
         mstem, mext = os.path.splitext(metrics)
-        targets += [metrics] + glob.glob(f"{mstem}_*{mext}")
+        targets += [metrics] + glob.glob(f"{glob.escape(mstem)}_*{glob.escape(mext)}")
     for f in targets:
         if os.path.isfile(f):
             os.remove(f)
@@ -202,10 +203,14 @@ def held(got, want):
             return False
         if k in ("caca_mean", "caca_min"):
             tol = TOL_CACA if k == "caca_mean" else 5 * TOL_CACA
-            if type(got[k]) not in (int, float) or not math.isfinite(got[k]) or not (abs(got[k] - v) <= tol):
+            if (type(got[k]) not in (int, float) or type(v) not in (int, float)
+                    or not math.isfinite(got[k]) or not math.isfinite(v)
+                    or abs(Decimal(str(got[k])) - Decimal(str(v))) > Decimal(str(tol))):
                 return False
         elif k == "motif_rmsd":
-            if type(got[k]) not in (int, float) or not math.isfinite(got[k]) or not (abs(got[k] - v) <= TOL_MOTIF):
+            if (type(got[k]) not in (int, float) or type(v) not in (int, float)
+                    or not math.isfinite(got[k]) or not math.isfinite(v)
+                    or abs(Decimal(str(got[k])) - Decimal(str(v))) > Decimal(str(TOL_MOTIF))):
                 return False
         elif got[k] != v:
             return False
@@ -250,7 +255,7 @@ def main():
     bundle = option("weights", os.path.expanduser("~/.cache/localfold/af3am-rfd4p"))
     if not option("weights"):    # (the default: fetched as a user's first run fetches it)
         subprocess.run([os.path.join(REPO, "cpp", "featurise", "fetch-weights"), "rfd4p"], check=True)
-    if not os.path.exists(os.path.join(bundle, "config.json")) or not glob.glob(os.path.join(bundle, "*.bin.zst")):
+    if not os.path.exists(os.path.join(bundle, "config.json")) or not glob.glob(os.path.join(glob.escape(bundle), "*.bin.zst")):
         sys.exit(f"no RFD4-Proteina weights at {bundle} (af3-any-model's rfd4p*.bin.zst and config.json)")
     if not os.access(BINARY, os.X_OK):
         sys.exit(f"{os.path.relpath(BINARY, REPO)} is not built - bash build.sh rfd4p")

@@ -176,5 +176,37 @@ class Rfd4pGateTests(unittest.TestCase):
                     gate.main()
 
 
+    def test_glob_metacharacters_in_tmp_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bracket = os.path.join(tmp, "run[1]")
+            sibling = os.path.join(tmp, "run1")
+            os.makedirs(bracket)
+            os.makedirs(sibling)
+            b_pdb = os.path.join(bracket, "campaign_2.pdb")
+            s_pdb = os.path.join(sibling, "campaign_2.pdb")
+            b_met = os.path.join(bracket, "fold.metrics_2.json")
+            s_met = os.path.join(sibling, "fold.metrics_2.json")
+            for p in (b_pdb, s_pdb, b_met, s_met):
+                open(p, "w").close()
+            out = os.path.join(bracket, "campaign.pdb")
+            met = os.path.join(bracket, "fold.metrics.json")
+            self.assertEqual(gate.design_outputs(out), [b_pdb])
+            gate.cleanup_outputs(out, met)
+            self.assertFalse(os.path.exists(b_pdb))
+            self.assertFalse(os.path.exists(b_met))
+            self.assertTrue(os.path.exists(s_pdb))
+            self.assertTrue(os.path.exists(s_met))
+
+    def test_held_inclusive_decimal_tolerance_boundaries(self):
+        for key, base, edge, beyond in (
+            ("caca_mean", 3.80, 3.82, 3.821),
+            ("caca_min", 3.80, 3.90, 3.901),
+            ("motif_rmsd", 0.50, 0.55, 0.551),
+        ):
+            with self.subTest(key=key):
+                self.assertTrue(gate.held({key: edge}, {key: base}))
+                self.assertFalse(gate.held({key: beyond}, {key: base}))
+
+
 if __name__ == "__main__":
     unittest.main()
