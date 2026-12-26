@@ -2086,6 +2086,18 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
 #endif
 }
 
+#ifndef LF_TINW3
+#define LF_TINW3 1      // (tinw90many.cuh: OpenDDE's 8-bit triangle input on three consumer warpgroups; 0: tinw90Fp8K256PP)
+#endif
+#if !defined(LF_TINW90_TU)
+#undef LF_TINW3         // (its unit alone has the kernel)
+#define LF_TINW3 0
+#endif
+#if LF_TINW3
+}  // namespace tinw90
+#include "tinw90many.cuh"
+namespace tinw90 {
+#endif
 #if defined(LF_TINW90_TU)
 #define TINW90_API
 #else
@@ -2106,6 +2118,14 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
     if constexpr (C == 320 || C == 384 || C == 448) {
       using L2 = Lay8_256<C>;
       const int rt128 = (p.rowTiles + 1) / 2;
+#if LF_TINW3
+      if constexpr (C == 384) if (usePP && t2E8 && p.rowTiles >= 600) {      // (from about 200 tokens; under it, and at 320 and 448 channels, it is slower)
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90ManyK<C, true>), a, (size_t)LayMany<C>::SMEM, "tinw90::tinw90ManyK");
+        tinw90ManyK<C, true><<<(unsigned)std::min((p.rowTiles + 2) / 3, sms), LayMany<C>::NTH, LayMany<C>::SMEM, stream>>>(p);
+        return;
+      }
+#endif
       if (usePP) {
         if (t2E8) {
           static LF_TLS bool a = false;
