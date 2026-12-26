@@ -48,7 +48,21 @@ constexpr int XSLAB = 64 * 64 * 2;         // one gathered slab: 64 rows x 64 k 
 // makes the term C*128*EB, linear in C, which reaches 448 (Mol-1) and 512 (OpenDDE). The cost is
 // re-reading the weight once per (row tile x column block) instead of once per CTA; every CTA reads
 // the SAME weight, so that traffic is served by L2, not HBM.
-template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true>
+// WBUF: 0 keeps the per-warpgroup blocked layout (WBYTES = RG * WONE, each warpgroup holding its
+// own 128-column block); >0 SHARES that many blocks across the whole CTA, so the weight costs WONE
+// no matter how many warpgroups read it. Every warpgroup reads the SAME bytes, so the extra reads
+// hit L2 rather than HBM - ginw90.cuh:16's idiom. That is what buys occupancy at the widths where
+// the resident C x Wd weight is what runs out:
+//
+//   width   resident        shared          warps/SM
+//    256    RG=5            RG=6            20 -> 24
+//    320    RG=2 231,960    RG=4 215,600     8 -> 16
+//    384    RG=2            RG=4             8 -> 16
+//    448    does not fit    RG=3 216,104     0 -> 12
+//    512    does not fit    RG=3 216,104     0 -> 12
+//
+// 320 and 384 pad to the same WDP and CP and are byte-identical layouts.
+template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0>
 struct LayW {
   static constexpr int EB    = (int)sizeof(OT);    // 2 for f16/bf16, 1 for e4m3
   static constexpr int KPS   = EB == 1 ? 128 : 64; // k a slab: FP8 wgmma is k32, the 16-bit one k16
@@ -70,15 +84,21 @@ struct LayW {
   static constexpr int W_O   = RG * STG * TILE;
   static constexpr int WCOL  = WRES ? CP : 128;       // output columns of weight held at once
   static constexpr int WONE  = WCOL * WDP * EB;       // one warpgroup's weight
-  static constexpr int WBYTES = WRES ? WONE : RG * WONE;
+  static constexpr bool WSHARE = !WRES && WBUF > 0;
+  static constexpr int NWCOPY = WRES ? 1 : (WSHARE ? WBUF : RG);   // copies of the weight block held
+  static constexpr int WBYTES = NWCOPY * WONE;
   static constexpr int OB_O  = W_O + WBYTES;
   static constexpr int BAR_O = OB_O + CP * 4;
-  static constexpr int SMEM  = BAR_O + (RG * STG + 1 + (WRES ? 0 : RG)) * 8 + 1024;
+  static constexpr int SMEM  = BAR_O + (RG * STG + 1 + (WRES ? 0 : NWCOPY)) * 8 + 1024;
   static constexpr int NTHR  = RG * 128;
   static_assert(SMEM <= 232448, "goutw90 shared memory - this width needs the streamed ring, not residency");
   static_assert(WD % 64 == 0, "goutw90: Wd is a multiple of 64 (the TMA box's k granularity)");
   static_assert(C % 64 == 0, "goutw90: C is a multiple of 64 (the pair store's column granularity)");
   static_assert(ROWS == 64, "goutw90 v1: 64-row tiles, as gout90K");
+  static_assert(WBUF <= 1, "goutw90: WBUF > 1 is not wired - one shared block stages under a CTA-wide "
+                           "sync, which a second buffer would replace with a producer/consumer phase pair");
+  static_assert(!WSHARE || STG == 1, "goutw90: the shared block steps the column loop in lockstep "
+                                     "across warpgroups, which assumes one tile stage");
 };
 
 // v1 serves 128 (the width that validates it against gout90K) and 256 (Protenix-2).
@@ -181,11 +201,11 @@ template <class OT, bool KHALF> struct Chain<OT, 0, KHALF> {
 // v1 is single-buffered on purpose. Byte identity with gout90K does not depend on the staging - only
 // on the MMA chain and the order the residual is added - so correctness is settled first and the
 // double buffering gout90K carries is put back afterwards, measured.
-template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true>
+template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0>
 __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
-  using L = LayW<OT, C, WD, ROWS, RG, STG, WRES>;
+  using L = LayW<OT, C, WD, ROWS, RG, STG, WRES, WBUF>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
   uint8_t* sW = smem + L::W_O;
@@ -199,7 +219,7 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
   for (int i = tid; i < L::CP; i += L::NTHR) sOb[i] = (p.ob && i < C) ? p.ob[i] : 0.f;
   if (tid == 0) {
     for (int s = 0; s < RG; ++s) barInit(full + s, 1);
-    for (int s = 0; s < (WRES ? 1 : RG); ++s) barInit(wBar + s, 1);
+    for (int s = 0; s < (WRES ? 1 : L::NWCOPY); ++s) barInit(wBar + s, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     if constexpr (WRES) {
       barExpect(wBar, L::WONE);
@@ -216,27 +236,47 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
 
   const int stride = (int)gridDim.x * RG, first = (int)blockIdx.x * RG + wg;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
+  // Warpgroup 0 has the smallest `first` and so the largest trip count. With the weight block
+  // shared, the column loop carries __syncthreads(), so every warpgroup must execute the same
+  // number of iterations; one past its own tiles runs DRY - it still arrives at every barrier and
+  // simply produces no output. (KITE, issue 5 #8074025365: partial final groups must still
+  // contribute their arrivals even when they have no rows.)
+  const int first0 = (int)blockIdx.x * RG;
+  const int nIterAll = first0 < p.tiles ? (p.tiles - first0 + stride - 1) / stride : 0;
+  const int nLoop = L::WSHARE ? nIterAll : nIter;
   const bool issuer = wiw == 0 && lane == 0;
   uint8_t* st = smem + (size_t)wg * L::TILE;        // this warpgroup's tile: gathered then one pair block
   uint8_t* sP = st + L::XT;
-  uint8_t* sWg = sW + (WRES ? 0 : wg * L::WONE);   // blocked: this warpgroup's own weight block
+  uint8_t* sWg = sW + ((WRES || L::WSHARE) ? 0 : wg * L::WONE);  // shared: one block for the CTA
   uint32_t phase = 0, wphase = 0;
 
-  for (int k = 0; k < nIter; ++k) {
-    const int t = first + k * stride, ar = t / p.tilesRow, b0 = (t % p.tilesRow) * ROWS;
+  for (int k = 0; k < nLoop; ++k) {
+    const bool live = !L::WSHARE || (first + k * stride) < p.tiles;
+    const int t = live ? first + k * stride : 0;
+    const int ar = t / p.tilesRow, b0 = (t % p.tilesRow) * ROWS;
     // the gathered rows, KSL slabs of 64 channels
-    if (issuer) {
+    if (live && issuer) {
       barExpect(full + wg, L::XT);
 #pragma unroll
       for (int ks = 0; ks < L::KSL; ++ks)
         tma3(su(st) + ks * XSLAB, &p.mx, full + wg, ks * L::KPS, ar * p.n + b0);
     }
-    barWait(full + wg, phase & 1); ++phase;
-    barSync(1 + wg);
+    if (live) { barWait(full + wg, phase & 1); ++phase; barSync(1 + wg); }
 
 #pragma unroll 1
     for (int nb = 0; nb < L::NBLK; ++nb) {
-      if constexpr (!WRES) {        // this block's 128 output columns of weight, from L2
+      if constexpr (L::WSHARE) {    // ONE 128-column block for the whole CTA, restaged per column
+        __syncthreads();            // every warpgroup has finished reading the previous block
+        if (tid == 0) {
+          barExpect(wBar, L::WONE);
+#pragma unroll
+          for (int ks = 0; ks < L::KSL; ++ks)
+            tma3(su(sW) + ks * WSLAB, &p.mw, wBar, ks * L::KPS, nb * 128);
+        }
+        barWait(wBar, wphase & 1); ++wphase;
+        __syncthreads();
+        if (!live) continue;        // AFTER both barriers: a dry warpgroup still arrives at each
+      } else if constexpr (!WRES) { // this block's 128 output columns of weight, from L2
         if (issuer) {
           barExpect(wBar + wg, L::WONE);
 #pragma unroll
