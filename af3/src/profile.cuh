@@ -25,11 +25,14 @@ inline std::vector<std::pair<uint64_t, uint64_t>> intervals;
 // the default --profile carries no extra state and does no extra work.
 // Overloads share a short name, and so share a name pointer, as byName does.
 inline const char* tracePath = nullptr;
+inline int traceWindows = 0;        // windows already written to tracePath, so later ones append
 struct Launch {
   uint64_t start, end, graphNodeId;
   const std::string* name;            // owned by byName, which outlives this vector
   uint32_t stream, device, context, graphId;
-  int32_t gridX, blockX;
+  // All three extents of each: a launch whose grid or block is 2-D or 3-D has no
+  // single "width", so gridX alone would understate the CTA count and the block size.
+  int32_t gridX, gridY, gridZ, blockX, blockY, blockZ;
 };
 inline std::vector<Launch> launches;
 inline double summed = 0;
@@ -71,7 +74,8 @@ inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_
       intervals.emplace_back(start, end);
       if (tracePath)
         launches.push_back({start, end, k->graphNodeId, &it->second->first,
-                            k->streamId, k->deviceId, k->contextId, k->graphId, k->gridX, k->blockX});
+                            k->streamId, k->deviceId, k->contextId, k->graphId,
+                            k->gridX, k->gridY, k->gridZ, k->blockX, k->blockY, k->blockZ});
     }
   }
   if (on && status != CUPTI_ERROR_MAX_LIMIT_REACHED) partial = true;
@@ -151,22 +155,31 @@ inline void Window::stop(int top) {
     if (partial || dropped) {
       fprintf(stderr, "--profile-trace: no trace written, the recording is incomplete\n");
     } else {
-      FILE* f = fopen(tracePath, "w");
+      // A run can profile more than one window (--affinity and --batch fold several
+      // inputs, each in its own window), so the first window starts the file and the
+      // rest append a window of their own: truncating here would leave only the last.
+      // Each window carries its own origin, since each is timed from its own first launch.
+      FILE* f = fopen(tracePath, traceWindows ? "a" : "w");
       if (!f) { fprintf(stderr, "--profile-trace: cannot write %s\n", tracePath); lfExit(1); }
       std::sort(launches.begin(), launches.end(), [](const Launch& a, const Launch& b) {
         return a.start != b.start ? a.start < b.start : a.end < b.end;
       });
       const uint64_t t0 = launches.empty() ? 0 : launches.front().start;
-      fprintf(f, "# launches %zu, untimed %zu, origin_ns %llu\n", launches.size(), untimed,
-              (unsigned long long)t0);
-      fprintf(f, "start_ns\tend_ns\tdur_ns\tdevice\tcontext\tstream\tgrid_x\tblock_x\tgraph\tgraph_node\tkernel\n");
+      fprintf(f, "# window %d, launches %zu, untimed %zu, origin_ns %llu\n", traceWindows,
+              launches.size(), untimed, (unsigned long long)t0);
+      if (!traceWindows)
+        fprintf(f, "window\tstart_ns\tend_ns\tdur_ns\tdevice\tcontext\tstream\tgrid_x\tgrid_y\tgrid_z\tblock_x\tblock_y\tblock_z\tgraph\tgraph_node\tkernel\n");
       for (const Launch& v : launches)
-        fprintf(f, "%llu\t%llu\t%llu\t%u\t%u\t%u\t%d\t%d\t%u\t%llu\t%s\n",
+        fprintf(f, "%d\t%llu\t%llu\t%llu\t%u\t%u\t%u\t%d\t%d\t%d\t%d\t%d\t%d\t%u\t%llu\t%s\n",
+                traceWindows,
                 (unsigned long long)(v.start - t0), (unsigned long long)(v.end - t0),
                 (unsigned long long)(v.end - v.start), v.device, v.context, v.stream,
-                v.gridX, v.blockX, v.graphId, (unsigned long long)v.graphNodeId, v.name->c_str());
+                v.gridX, v.gridY, v.gridZ, v.blockX, v.blockY, v.blockZ,
+                v.graphId, (unsigned long long)v.graphNodeId, v.name->c_str());
       if (ferror(f) || fclose(f)) { fprintf(stderr, "--profile-trace: cannot write %s\n", tracePath); lfExit(1); }
-      fprintf(stderr, "--profile-trace: %zu launches written to %s\n", launches.size(), tracePath);
+      fprintf(stderr, "--profile-trace: %zu launches written to %s (window %d)\n",
+              launches.size(), tracePath, traceWindows);
+      ++traceWindows;
     }
   }
   std::vector<std::pair<std::string, std::pair<double, int>>> rows(byName.begin(), byName.end());
