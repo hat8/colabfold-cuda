@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <cstring>
 
 [[noreturn]] static void lfExit(int code) { std::_Exit(code); }
 static void checkCuda(cudaError_t e) {
@@ -51,13 +52,28 @@ static void checkReport(const char* name, int calls) {
   assert(prof::intervals.size() == size_t(calls) && prof::summed > 0);
 }
 
+static int countLines(const char* path, const char* prefix) {
+  FILE* f = fopen(path, "r");
+  assert(f);
+  char line[512];
+  int n = 0;
+  const size_t len = strlen(prefix);
+  while (fgets(line, sizeof line, f))
+    if (!strncmp(line, prefix, len)) ++n;
+  fclose(f);
+  return n;
+}
+
 // --profile-trace keeps the stream and the extents the summary drops. Two non-blocking
-// streams, so the records must carry two stream ids and overlap in time; and with no path
-// the vector must stay empty, which is what keeps the default --profile free.
+// streams, so the records must carry two stream ids and overlap in time; the grid and block
+// are 3-D and 2-D, so every extent must survive, not just x; a second window must append
+// rather than replace, since a multi-input run profiles one window an input; and with no
+// path the vector must stay empty, which is what keeps the default --profile free.
 static void traceKeepsStreams(const char* path) {
   int* v;
   CK(cudaMalloc(&v, sizeof(int)));
   CK(cudaMemset(v, 0, sizeof(int)));
+  int rows = 0;
   cudaStream_t a, b;
   CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking));
   CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking));
@@ -66,20 +82,38 @@ static void traceKeepsStreams(const char* path) {
     prof::Window trace;
     prof::tracePath = path;
     trace.start();
-    slowJob<<<1, 64, 0, a>>>(v, 4000000);
-    slowJob<<<1, 64, 0, b>>>(v, 4000000);
+    slowJob<<<dim3(2, 3, 4), dim3(32, 2), 0, a>>>(v, 4000000);
+    slowJob<<<dim3(2, 3, 4), dim3(32, 2), 0, b>>>(v, 4000000);
     trace.stop(1);
     assert(prof::launches.size() == 2);
     assert(prof::launches[0].stream != prof::launches[1].stream);
     assert(prof::launches[0].start < prof::launches[1].end &&
            prof::launches[1].start < prof::launches[0].end);   // they ran together
+    // Every extent, not just x: gridX alone would call this a 2-block launch of 32 threads.
     for (const prof::Launch& l : prof::launches)
-      assert(l.name && *l.name == "slowJob" && l.gridX == 1 && l.blockX == 64 && l.end > l.start);
+      assert(l.name && *l.name == "slowJob" && l.end > l.start &&
+             l.gridX == 2 && l.gridY == 3 && l.gridZ == 4 &&
+             l.blockX == 32 && l.blockY == 2 && l.blockZ == 1);
     FILE* f = fopen(path, "r");
     assert(f);
     char first[64] = {0};
     assert(fgets(first, sizeof first, f) && first[0] == '#');
     fclose(f);
+    assert(countLines(path, "# window ") == 1 && countLines(path, "window\tstart_ns") == 1);
+    rows = countLines(path, "0\t");
+    assert(rows == 2);   // both launches of this window
+  }
+  {   // a second window appends: a run that folds several inputs must keep them all
+    prof::Window trace;
+    prof::tracePath = path;
+    trace.start();
+    slowJob<<<dim3(5, 1, 1), dim3(64, 1), 0, a>>>(v, 1000);
+    trace.stop(1);
+    assert(prof::launches.size() == 1 && prof::launches[0].gridX == 5);
+    assert(countLines(path, "# window ") == 2);              // both window headers
+    assert(countLines(path, "window\tstart_ns") == 1);        // one column header only
+    assert(countLines(path, "0\t") == rows);                  // window 0's rows survived
+    assert(countLines(path, "1\t") == 1);                     // and window 1 is there
   }
   {   // with no path the records are not kept at all
     prof::Window trace;
