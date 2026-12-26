@@ -14,6 +14,8 @@ the same way.
 """
 import sys
 
+from _nan_guard import nan_first_key
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -136,7 +138,7 @@ for k, name in enumerate(names):
         ok &= e <= 1e-5
         continue
     ok &= held("d " + name, rd(f"p{k}"), dm_grad(name), 1e-4)
-worst.sort(reverse=True)
+worst.sort(key=nan_first_key, reverse=True)
 print(f"worst: {worst[0][0]:.2e} ({worst[0][1]})")
 print("ALL HELD" if ok else "SOME DIFFER")
 sys.exit(0 if ok else 1)

@@ -14,6 +14,8 @@ over the frames Protenix's own Featurizer.get_token_frame builds from the case's
 """
 import sys
 
+from _nan_guard import worst_of
+
 import biotite.structure as struc
 import numpy as np
 import torch
@@ -75,11 +77,11 @@ EPS = 1e-6     # (configs_base.py's, every loss)
 worst = 0.0
 def check(what, mine, ref, bar):
     global worst
-    e = abs(mine - ref) / max(abs(ref), 1e-12); worst = max(worst, e / bar)
+    e = abs(mine - ref) / max(abs(ref), 1e-12); worst = worst_of(worst, e / bar)
     print(f"  {what:22s} C++ {mine:.10f}  Protenix {ref:.10f}  rel {e:.2e}")
 def grad_check(what, mine, ref, bar):
     global worst
-    e = float(np.sqrt(np.sum((mine - ref) ** 2) / max(np.sum(ref ** 2), 1e-300))); worst = max(worst, e / bar)
+    e = float(np.sqrt(np.sum((mine - ref) ** 2) / max(np.sum(ref ** 2), 1e-300))); worst = worst_of(worst, e / bar)
     print(f"  {what:22s} gradient relRMS {e:.2e}")
 
 # ---- diffusion: 4 (w(sigma) mse + smooth LDDT), as ProtenixLoss weighs them (alpha_diffusion 4, smooth_lddt 1)
@@ -143,7 +145,7 @@ l = PAELoss(min_bin=0, max_bin=32, no_bins=64, eps=EPS)(logits=lg[None], pred_co
                                                        frame_atom_index=fai, rep_atom_mask=T(arr.centre_atom_mask.astype(float)), has_frame=has)
 l.backward()
 check("pae", pv[2], l.item(), 1e-6); grad_check("d pae / d logits", rd("gPxPae").reshape(n, n, 64), lg.grad.numpy(), 1e-6)
-if int(has.sum()) != int(pv[3]): print("  the framed tokens differ"); worst = max(worst, 2)
+if int(has.sum()) != int(pv[3]): print("  the framed tokens differ"); worst = worst_of(worst, 2)
 ok = worst < 1
 print(f"worst {worst:.2e} of each bar  {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else 1)

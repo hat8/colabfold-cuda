@@ -10,6 +10,8 @@ mask zero; an atomised token is its one atom. Residue types map by name: the bat
 """
 import sys
 
+from _nan_guard import worst_of
+
 import numpy as np
 import torch
 
@@ -83,11 +85,11 @@ EPS = 1e-8
 worst = 0.0
 def check(what, mine, ref):
     global worst
-    e = abs(mine - ref) / max(abs(ref), 1e-12); worst = max(worst, e)
+    e = abs(mine - ref) / max(abs(ref), 1e-12); worst = worst_of(worst, e)
     print(f"  {what:22s} C++ {mine:.10f}  OpenFold3 {ref:.10f}  rel {e:.2e}")
 def grad_check(what, mine, ref):
     global worst
-    e = float(np.sqrt(np.sum((mine - ref) ** 2) / max(np.sum(ref ** 2), 1e-300))); worst = max(worst, e)
+    e = float(np.sqrt(np.sum((mine - ref) ** 2) / max(np.sum(ref ** 2), 1e-300))); worst = worst_of(worst, e)
     print(f"  {what:22s} gradient relRMS {e:.2e}")
 
 # ---- the diffusion terms (mse with its weighted alignment, bond, smooth LDDT; diffusion_loss's weighting)

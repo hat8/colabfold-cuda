@@ -13,6 +13,8 @@ same namings the C++ was handed - and random.choice replayed with the anchor the
 import os
 import sys
 
+from _nan_guard import worst_of
+
 import biotite.structure as struc
 import numpy as np
 import torch
@@ -163,7 +165,7 @@ for case in sorted((c for c in os.listdir(D) if c.startswith("case")), key=lambd
     swapped = int((np.abs(ours - xt[crop_slots]).max(1) > 1e-3).sum())
     ok = e < 1e-5 and same_mask and cand_ok and not mismatch
     failures += not ok
-    worst = max(worst, e if same_mask else 1.0)
+    worst = worst_of(worst, e if same_mask else worst_of(e, 1.0))
     path = ("no symmetric chains" if not chain_log.get("has_sym_chain", True) else
             "chain permutation failed (the identity)" if not chain_log else
             "better, permuted" if chain_log.get("algo:better_permute") else

@@ -18,6 +18,8 @@ imported and called - not a transcription - with autograd for every gradient, ag
 import os
 import sys
 
+from _nan_guard import worst_of
+
 import numpy as np
 import torch
 from rf3.loss.af3_losses import DiffusionLoss, distogram_loss
@@ -39,11 +41,11 @@ x = T(flat(rd("x"), 3)); xt = T(flat(rd("xt"), 3)); gm = T(flat(rd("gm"), 1)[:, 
 worst = 0.0
 def check(what, mine, ref, bar):
     global worst
-    e = abs(mine - ref) / max(abs(ref), 1e-12); worst = max(worst, e / bar)
+    e = abs(mine - ref) / max(abs(ref), 1e-12); worst = worst_of(worst, e / bar)
     print(f"  {what:22s} C++ {mine:.10f}  RF3 {ref:.10f}  rel {e:.2e}")
 def grad_check(what, mine, ref, bar):
     global worst
-    e = float(np.sqrt(np.sum((mine - ref) ** 2) / max(np.sum(ref ** 2), 1e-300))); worst = max(worst, e / bar)
+    e = float(np.sqrt(np.sum((mine - ref) ** 2) / max(np.sum(ref ** 2), 1e-300))); worst = worst_of(worst, e / bar)
     print(f"  {what:22s} gradient relRMS {e:.2e}")
 
 # ---- the diffusion loss
@@ -95,7 +97,7 @@ ref = np.nan_to_num(arr.get_annotation("coord_to_be_noised"))
 mine = flat(rd("rf3Start"), 3)
 moved = int((~gmS).sum())
 e = float(np.abs(mine - ref).max())
-worst = max(worst, e / 1e-12)
+worst = worst_of(worst, e / 1e-12)
 print(f"  noise start            {moved} unresolved atoms placed, worst |difference| {e:.1e}")
 
 # ---- the crop cap: atomworks' own resize_crop_info_if_too_many_atoms on the case's crops, the atom array the noise
@@ -119,7 +121,7 @@ if os.path.exists(f"{D}/capCases.bin"):
         same = len(ref) == len(mine) and (np.sort(ref) == mine).all()
         bad += not same
         print(f"  crop cap               {nk} tokens, {mx} atoms at most: ours {len(mine)}, atomworks' {len(ref)}  {'same' if same else 'DIFFERENT'}")
-    worst = max(worst, bad * 1e9)
+    worst = worst_of(worst, bad * 1e9)
 
 # ---- the chirality term: RF3's own calc_chiral_grads_flat_impl (the denoiser's input, rf3chiral.cuh) on two samples -
 # the case's prediction and truth at 1/16 - with the input's centres and ideal angles, in float64
@@ -133,8 +135,8 @@ if os.path.exists(f"{D}/chGrad.bin"):
     worst_ch = 0.0
     for k in range(2):
         e = float(np.sqrt(np.sum((mine[k] - ref[k]) ** 2) / max(np.sum(ref[k] ** 2), 1e-300)))
-        worst_ch = max(worst_ch, e)
-    worst = max(worst, worst_ch / 1e-9)
+        worst_ch = worst_of(worst_ch, e)
+    worst = worst_of(worst, worst_ch / 1e-9)
     print(f"  chirality term         {len(cen)} centres, 2 samples, {int((np.abs(ref).sum(-1) > 0).sum())} atom rows "
           f"non-zero, relRMS {worst_ch:.2e}")
 
@@ -230,7 +232,7 @@ if os.path.exists(f"{D}/symX.bin"):
     x_al, m_al = sub._resolve_subunits(mol_ent, mol_iid, torch.arange(A), xg, gm, xs)
     mine = flat(rd("symSub"), 3); mine_m = flat(rd("symSubGm"), 1)[:, 0] > 0
     e1 = float(np.abs(np.nan_to_num(x_al[0].numpy()) - mine).max()); e1m = int((m_al[0].numpy() != mine_m).sum())
-    worst = max(worst, e1 / 1e-12 + e1m)
+    worst = worst_of(worst, e1 / 1e-12 + e1m)
     print(f"  subunits               worst |difference| {e1:.1e}, masks differing {e1m}")
     gflat = rd("symGroups").astype(int); groups = []; at_ = 0
     while at_ < len(gflat):
@@ -241,7 +243,7 @@ if os.path.exists(f"{D}/symX.bin"):
     li = ResidueSymmetryResolution()({"X_L": xs}, li, groups)
     mine = flat(rd("symRes"), 3); mine_m = flat(rd("symResGm"), 1)[:, 0] > 0
     e2 = float(np.abs(np.nan_to_num(li["X_gt_L"][0].numpy()) - mine).max()); e2m = int((li["crd_mask_L"][0].numpy() != mine_m).sum())
-    worst = max(worst, e2 / 1e-12 + e2m)
+    worst = worst_of(worst, e2 / 1e-12 + e2m)
     print(f"  residues               {len(groups)} groups, worst |difference| {e2:.1e}, masks differing {e2m}")
 
 ok = worst < 1

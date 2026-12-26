@@ -9,6 +9,8 @@ minimum_lddt_symmetry_coords choosing among them - against the truth the C++ cho
 import os
 import sys
 
+from _nan_guard import worst_of
+
 import numpy as np
 import torch
 
@@ -104,6 +106,6 @@ for crop in sorted(c for c in os.listdir(D) if c.startswith("crop")):
     print(f"{crop}: {m} tokens, {len(feats['chain_swaps'])} chain combinations, {len(amino)} residue and {len(ligand)} "
           f"ligand groups; {swapped} of {len(crop_slots)} atoms take another's truth; against boltz: coordinates {e:.1e}, "
           f"resolved mask {'same' if np.array_equal(ours_m, theirs_m) else 'DIFFERS'}")
-    worst = max(worst, e if np.array_equal(ours_m, theirs_m) else 1.0)
+    worst = worst_of(worst, e if np.array_equal(ours_m, theirs_m) else worst_of(e, 1.0))
 print(f"worst {worst:.1e}  {'PASS' if worst < 1e-5 else 'FAIL'}")
 sys.exit(0 if worst < 1e-5 else 1)

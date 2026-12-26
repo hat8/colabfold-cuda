@@ -13,6 +13,8 @@ the distogram target as it bins it. The atoms are the case's existing slots in t
 """
 import sys
 
+from _nan_guard import worst_of
+
 import numpy as np
 import torch
 
@@ -139,14 +141,14 @@ worst = [0.0]
 def report(label, a, b):
     a, b = float(a), float(b)
     e = abs(a - b) / max(abs(b), 1e-30)
-    worst[0] = max(worst[0], e)
+    worst[0] = worst_of(worst[0], e)
     print(f"  {label:24s} ours {a: .10f}  boltz {b: .10f}  {e:.1e}")
 
 
 def grad_report(label, mine, ref):
     mine, ref = np.asarray(mine).ravel(), np.asarray(ref).ravel()
     e = np.linalg.norm(mine - ref) / max(np.linalg.norm(ref), 1e-30)
-    worst[0] = max(worst[0], e)
+    worst[0] = worst_of(worst[0], e)
     print(f"  {label:24s} gradient relative {e:.1e}")
 
 
