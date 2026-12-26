@@ -220,6 +220,7 @@ static int foldMain(int argc, char** argv) {
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
+    else if (!strncmp(argv[i], "--profile-trace=", 16)) { profile = true; prof::tracePath = argv[i] + 16; }   // one row a launch, with its stream
     else if (!strcmp(argv[i], "--pair-precision=fp32")) pairFp32 = true;
     else if (!strncmp(argv[i], "--confidence=", 13)) {
       if (!lf::parseFoldConfidence(argv[i] + 13, confidenceMode, confidenceSeen)) return 1;
