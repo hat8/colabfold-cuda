@@ -88,7 +88,11 @@ struct LayW {
   static constexpr int NWCOPY = WRES ? 1 : (WSHARE ? WBUF : RG);   // copies of the weight block held
   static constexpr int WBYTES = NWCOPY * WONE;
   static constexpr int OB_O  = W_O + WBYTES;
-  static constexpr int BAR_O = OB_O + CP * 4;
+  // C, not CP: the tail column block's dead columns never read this array - the epilogue hands them
+  // a zero bias directly, which is the number they read before - so the slots the store would drop
+  // need not exist. 256 bytes at 320 and at 448, and those two widths sit inside a kilobyte of the
+  // budget at the occupancy above the one they run at.
+  static constexpr int BAR_O = OB_O + C * 4;
   static constexpr int SMEM  = BAR_O + (RG * STG + 1 + (WRES ? 0 : NWCOPY)) * 8 + 1024;
   static constexpr int NTHR  = RG * 128;
   static_assert(SMEM <= 232448, "goutw90 shared memory - this width needs the streamed ring, not residency");
@@ -214,9 +218,9 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
   uint64_t* wBar = full + RG;                                       // blocked: one per warpgroup
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
 
-  // CP, not C: the last column block of a padded width reads bias past the real end. Those columns
-  // are dropped by the store, but they must not be read uninitialised.
-  for (int i = tid; i < L::CP; i += L::NTHR) sOb[i] = (p.ob && i < C) ? p.ob[i] : 0.f;
+  // C, not CP. A padded width's last column block used to read bias past the real end, so the array
+  // was padded and zeroed to CP; the epilogue now hands those columns their zero directly.
+  for (int i = tid; i < C; i += L::NTHR) sOb[i] = p.ob ? p.ob[i] : 0.f;
   if (tid == 0) {
     for (int s = 0; s < RG; ++s) barInit(full + s, 1);
     for (int s = 0; s < (WRES ? 1 : L::NWCOPY); ++s) barInit(wBar + s, 1);
@@ -314,9 +318,16 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
       const uint32_t rl = 16 * wiw + g;
       const float* ob = sOb + nb * 128;
       const float al = p.alpha;
+      // A padded width's tail block is half dead: its columns 64..127 are past C, computed from TMA
+      // zero fill and dropped by the store. They used to read a zeroed slot of sOb; they take the
+      // same zero from here. The column a lane reads is 8 * nbb + 2 * q, so nbb < 8 is exactly the
+      // live half (max 63) and nbb >= 8 exactly the dead one (min 64): the test is on nbb alone,
+      // uniform across the warp.
+      const bool otail = (L::CP > C) && nb == L::NBLK - 1;
 #pragma unroll
       for (int nbb = 0; nbb < 16; ++nbb) {
-        const float2 b = *reinterpret_cast<const float2*>(ob + 8 * nbb + 2 * q);
+        const float2 b = (otail && nbb >= 8) ? make_float2(0.f, 0.f)
+                                             : *reinterpret_cast<const float2*>(ob + 8 * nbb + 2 * q);
         uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nbb >> 3) * 8192 + swz(rl, (uint32_t)((nbb & 7) * 16)) + 4 * q);
         uint32_t* r1 = r0 + 8 * 128 / 4;
         const uint32_t x0 = *r0, x1 = *r1;
