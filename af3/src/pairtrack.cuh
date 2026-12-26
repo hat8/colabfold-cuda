@@ -2,6 +2,10 @@
 // shared by the pairformer, the MSA stack and the template stack. Transcribed from
 // cpu/af3/trunk/pairformer.js; generic in channels, heads and head width.
 #pragma once
+#include "q16bytes.h"
+#if LF_O16_BYTES == 2
+#include "o16bprobe.h"
+#endif
 #include "common.cuh"
 #include "multigpu.cuh"
 #include "liveunits.cuh"      // the wide models' hidden channels that add nothing
@@ -3337,10 +3341,25 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                       fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && lfmath::allowApprox() &&
                                       gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
         fl90::GATE_OUT.gatherE8 = false;
+#if LF_O16_BYTES
+        const bool o16b = whole && !f8 && PAIR16 && fl90::GATE_OUT.want && fl90::GATE_OUT.in && !fl90::GATE_OUT.k8 && !fl90::GATE_OUT.q8 && C == 128 && Wd == 128 &&
+                          gout90::canConsumeO16(n, tr, outBias != nullptr, gateBias != nullptr);
+#if LF_O16_BYTES == 1
+        fl90::GATE_OUT.wantGatherE8 = fl90::GATE_OUT.wantGatherE8 || o16b;
+#endif
+#endif
         const bool q8 = GRID_Q8.done;
         GRID_Q8 = GridQ8{};
         if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+#if LF_O16_BYTES == 2
+        if (o16b && fl90::GATE_OUT.att) {
+          static half* o8 = nullptr; static size_t room = 0;
+          if (prs * 128 > room) { room = prs * 128; CK(cudaMalloc(&o8, room)); fprintf(stderr, "o16b: the attention's output stored as bytes, n %d\n", n); }
+          fl90::o16bPackK<<<8192, 256, 0, STREAM>>>(gathered, reinterpret_cast<uint8_t*>(o8), prs * 8); CK(cudaGetLastError());
+          gathered = o8; fl90::GATE_OUT.gatherE8 = true;
+        }
+#endif
         if (gout90::FUSE_GIN.want) {
           if (!tr && whole && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && (!outBias || gridbias90::enabled())) {
             gout90::FUSE_GIN.out = qkvgOut;

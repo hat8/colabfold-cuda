@@ -1542,6 +1542,9 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   // (a Hopper card: toutw90.cuh, wide pairs 320 / 384 / 448 / 512 channels)
   if constexpr ((C == 320 || C == 384 || C == 448 || C == 512) && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !ob && Wout && toutw90::run<C>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, K)) return;
+#if LF_T2_BYTES16
+  if constexpr (std::is_same_v<T2, half>) if (t2 && toutw90::WIDE_T2_E8_PTR == t2) { fprintf(stderr, "triangleOutRun: a gate stored as bytes was not read as bytes\n"); lfExit(1); }
+#endif
   // (K: the planes contracted, the rest idle - liveunits.cuh. The forms below read all C)
   // (LIVE forms below skip planes [K, C) without zeroPlanes; non-LIVE fallback paths still zero them)
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)

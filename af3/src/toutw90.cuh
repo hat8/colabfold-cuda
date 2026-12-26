@@ -19,6 +19,7 @@
 #define LF_TRI_KTAIL 1
 #endif
 #include "tu_common.cuh"
+#include "t2bytes16.h"
 #if !defined(LF_TOUTW90_TU)
 #include "gin90.cuh"
 #endif
@@ -39,6 +40,11 @@ inline bool willUseFp8T2E8() {
   const int v2 = (v2Env >= 0) ? v2Env : 0;
   return t2E8 && mode == 1 && v2 == 0;
 }
+// (t2bytes16.h: run<320, 384, 448>'s 16-bit forms with 16-bit sums)
+inline bool willUseBytes16() {
+  static const bool on = LF_T2_BYTES16 && hopperKernels() && !fp8Asked90() && haccAllowed();
+  return on && PAIR16;      // (asked every time: OpenDDE's confidence head holds a 32-bit pair)
+}
 #endif
 
 struct Params {
@@ -53,6 +59,7 @@ struct Params {
   __nv_bfloat16* pPtr;    // bf16 [L][L][C]   (for Zero-SMEM LDG.128/STG.128 epilogue)
   int L, Lp, tilesRow, tiles;
   float scA;              // e4m3 activation scale (default 16.f)
+  bool t2b;               // (t2bytes16.h: t2 is C bytes of e4m3 a pair)
   int slabs;              // the 64-plane slabs of the product to read (the LIVE forms): the planes past them are zero, with no weight
 };
 
@@ -479,11 +486,24 @@ __device__ __forceinline__ void stg128Evict(void* ptr, uint4 v) {
                :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
 }
 
+#if LF_T2_BYTES16
+// (t2bytes16.h: eight gates of e4m3 where eight halves were; widened after the loads are all issued)
+__device__ __forceinline__ uint4 t2Load8(const half* t2, size_t rowOff, size_t col) {
+  const uint2 v = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(t2) + rowOff + col));
+  return make_uint4(v.x, v.y, 0u, 0u);
+}
+__device__ __forceinline__ uint4 t2Widen8(const uint4& v) {
+  uint4 o;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(o.x) : "h"((uint16_t)v.x)); asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(o.y) : "h"((uint16_t)(v.x >> 16)));
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(o.z) : "h"((uint16_t)v.y)); asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(o.w) : "h"((uint16_t)(v.y >> 16)));
+  return o;
+}
+#endif
 template <int C, bool SCALED, bool EVICT = false>
 __device__ __forceinline__ void epiloguePreloadR0(
     uint4 (&t20)[(C / 2) / 32], uint4 (&p0)[(C / 2) / 32],
     const half* __restrict__ t2, const __nv_bfloat16* __restrict__ pair,
-    int myI, int r0, int L, int Lp, int colBase, int q) {
+    int myI, int r0, int L, int Lp, int colBase, int q, bool t2b = false) {
   constexpr int NG = (C / 2) / 32;
   const bool v0 = (r0 < L);
   const half* t2_r0 = v0 ? (t2 + ((size_t)myI * Lp + r0) * C + colBase + q * 8) : nullptr;
@@ -492,6 +512,13 @@ __device__ __forceinline__ void epiloguePreloadR0(
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
     const size_t off = (size_t)gg * 32;
+#if LF_T2_BYTES16
+    if (t2b) {
+      t20[gg] = v0 ? t2Load8(t2, ((size_t)myI * Lp + r0) * C, colBase + q * 8 + off) : z4;
+      p0[gg] = v0 ? (EVICT ? ldg128Evict(p_r0 + off) : *reinterpret_cast<const uint4*>(p_r0 + off)) : z4;
+      continue;
+    }
+#endif
     if constexpr (EVICT) {
       t20[gg] = v0 ? ldg128Evict(t2_r0 + off) : z4;
       p0[gg]  = v0 ? ldg128Evict(p_r0 + off)  : z4;
@@ -582,7 +609,7 @@ template <int C, bool EVICT = false>
 __device__ __forceinline__ void epilogueFinishH(
     const uint32_t (&acc)[C / 8], const uint4 (&t20)[(C / 2) / 32], const uint4 (&p0)[(C / 2) / 32],
     const half* __restrict__ t2, __nv_bfloat16* __restrict__ pair,
-    int myI, int r0, int L, int Lp, int colBase, int q) {
+    int myI, int r0, int L, int Lp, int colBase, int q, bool t2b = false) {
   constexpr int NG = (C / 2) / 32;
   const int r1 = r0 + 8;
   const bool v0 = (r0 < L), v1 = (r1 < L);
@@ -594,6 +621,13 @@ __device__ __forceinline__ void epilogueFinishH(
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
     const size_t off = (size_t)gg * 32;
+#if LF_T2_BYTES16
+    if (t2b) {
+      t21[gg] = v1 ? t2Load8(t2, ((size_t)myI * Lp + r1) * C, colBase + q * 8 + off) : z4;
+      p1[gg] = v1 ? (EVICT ? ldg128Evict(p_r1 + off) : *reinterpret_cast<const uint4*>(p_r1 + off)) : z4;
+      continue;
+    }
+#endif
     if constexpr (EVICT) {
       t21[gg] = v1 ? ldg128Evict(t2_r1 + off) : z4;
       p1[gg]  = v1 ? ldg128Evict(p_r1 + off)  : z4;
@@ -606,7 +640,11 @@ __device__ __forceinline__ void epilogueFinishH(
   for (int gg = 0; gg < NG; ++gg) {
     const int b = gg * 8;
     const size_t off = (size_t)gg * 32;
+#if LF_T2_BYTES16
+    const uint4 tg0 = transpose4x4(t2b ? t2Widen8(t20[gg]) : t20[gg], q);
+#else
     const uint4 tg0 = transpose4x4(t20[gg], q);
+#endif
     const uint4 pg0 = transpose4x4(p0[gg], q);
     uint4 o0;
     o0.x = gateAdd2H(pg0.x, tg0.x, acc[b + 0]);
@@ -623,7 +661,11 @@ __device__ __forceinline__ void epilogueFinishH(
   for (int gg = 0; gg < NG; ++gg) {
     const int b = gg * 8;
     const size_t off = (size_t)gg * 32;
+#if LF_T2_BYTES16
+    const uint4 tg1 = transpose4x4(t2b ? t2Widen8(t21[gg]) : t21[gg], q);
+#else
     const uint4 tg1 = transpose4x4(t21[gg], q);
+#endif
     const uint4 pg1 = transpose4x4(p1[gg], q);
     uint4 o1;
     o1.x = gateAdd2H(pg1.x, tg1.x, acc[b + 1]);
@@ -820,7 +862,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
         ++wTick;
       }
       uint4 t20[BN / 32], p0[BN / 32];
-      epiloguePreloadR0<C, false>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+      epiloguePreloadR0<C, false>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, p.t2b);
       wgmma_wait<0>();
       if (nb == 0 && tid == 0) {
 #pragma unroll
@@ -834,7 +876,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
           }
         }
       }
-      epilogueFinishH<C>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+      epilogueFinishH<C>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, p.t2b);
     } else {
       float acc[BN / 2];
       {
@@ -1051,12 +1093,12 @@ toutW90F16R3K(const __grid_constant__ Params p) {
         stepF16NH<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
         ++wTick;
       }
-      if (LIVE && N == 1) { epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q); }
+      if (LIVE && N == 1) { epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, p.t2b); }
 #pragma unroll
       for (int ks = 1; ks < NSL; ++ks) {
         if (LIVE && ks >= N) break;
         if (ks == N - 1) {
-          epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+          epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, p.t2b);
         }
         const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
         mbar_wait(bW + cur, ph);
@@ -1085,7 +1127,7 @@ toutW90F16R3K(const __grid_constant__ Params p) {
           }
         }
       }
-      epilogueFinishH<C, true>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+      epilogueFinishH<C, true>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, p.t2b);
     } else {
       float acc[BN / 2];
       {
@@ -2283,6 +2325,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const bool t2E8 = (WIDE_T2_E8_PTR == t2);
   WIDE_T2_E8_PTR = nullptr;
+  p.t2b = LF_T2_BYTES16 && t2E8 && mode == 2;
   p.mt2   = t2E8
       ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, t2,
                    { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp },
@@ -2305,6 +2348,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
 
   if (mode == 2) {
     static const bool hacc = haccAllowed();
+    if (p.t2b && !(hacc && v2 >= 2 && ptrAligned && C <= 448)) { fprintf(stderr, "toutw90: a gate stored as bytes reached a kernel that reads halves\n"); lfExit(1); }
     if (v2 >= 3 && ptrAligned && C <= 448) {
       constexpr int BN = C / 2;
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN,

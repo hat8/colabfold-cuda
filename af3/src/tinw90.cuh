@@ -10,6 +10,7 @@
 #define LF_TRI_KTAIL 1
 #endif
 #include "tu_common.cuh"
+#include "t2bytes16.h"
 #if !defined(LF_TINW90_TU)
 #include "gin90.cuh"
 #endif
@@ -41,6 +42,7 @@ struct Params {
 
 struct PlaneParams : Params {
   CUtensorMap ma, mb;
+  bool t2b = false;      // (t2bytes16.h: t2's rows C bytes of e4m3)
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -426,6 +428,19 @@ __device__ __forceinline__ void store16H(const PlaneParams& p, const uint32_t (&
         const int bh = 8 * j;
         const uint4 va = make_uint4(acc[bh + 0], acc[bh + 2], acc[bh + 4], acc[bh + 6]);
         const uint4 vb = make_uint4(acc[bh + 1], acc[bh + 3], acc[bh + 5], acc[bh + 7]);
+#if LF_T2_BYTES16
+        if (p.t2b) {
+          auto e4 = [](uint32_t lo, uint32_t hi) -> uint32_t {
+            uint16_t u, v;
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(u) : "r"(lo)); asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(v) : "r"(hi));
+            return (uint32_t)u | ((uint32_t)v << 16);
+          };
+          uint8_t* t8 = reinterpret_cast<uint8_t*>(p.t2) + c0 + j * 32;
+          if (qa < (size_t)p.pp) { *reinterpret_cast<uint2*>(t8 + ra * C) = make_uint2(e4(va.x, va.y), e4(va.z, va.w)); }
+          if (qb < (size_t)p.pp) { *reinterpret_cast<uint2*>(t8 + rb * C) = make_uint2(e4(vb.x, vb.y), e4(vb.z, vb.w)); }
+          continue;
+        }
+#endif
         if (qa < (size_t)p.pp) { *reinterpret_cast<uint4*>(p.t2 + ra * C + c0 + j * 32) = va; }
         if (qb < (size_t)p.pp) { *reinterpret_cast<uint4*>(p.t2 + rb * C + c0 + j * 32) = vb; }
       }
@@ -1124,7 +1139,7 @@ inline bool enabled16() {
 
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
-                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
+                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C, bool t2b = false) {
   static_assert(C == 320 || C == 384 || C == 448, "tinw90::run16 supports C=320/384/448");
   using L = Lay16<C>;
   const size_t pp = (size_t)np * np;
@@ -1141,7 +1156,7 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
   d.mw = input(w, (size_t)L::NT * 128);
   d.ma = plane(a); d.mb = plane(b);
   d.pair = pairBf; d.lnSc = lnSc; d.lnOf = lnOf; d.idle = (C - live) / 32;
-  d.mask = mask; d.t2 = t2; d.n = n; d.np = np; d.pp = pp; d.T = tr; d.rowTiles = (int)((pp + 127) / 128);
+  d.mask = mask; d.t2 = t2; d.n = n; d.np = np; d.pp = pp; d.T = tr; d.rowTiles = (int)((pp + 127) / 128); d.t2b = t2b;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (pairBf) {
 #ifndef LF_TINW_PP_MOL1
@@ -2213,7 +2228,7 @@ void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, boo
 void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
                    const Params& p, const PlaneParams* dp, cudaStream_t stream);
 void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
-              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, cudaStream_t stream);
+              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, bool t2b, cudaStream_t stream);
 inline bool enabled16() {
   static const bool on = hopperKernels() && !fp8Asked90();
   return on;
@@ -2221,7 +2236,9 @@ inline bool enabled16() {
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
                   const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
-  tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, STREAM);
+  const bool t2b = LF_T2_BYTES16 && toutw90::willUseBytes16() && (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
+  toutw90::WIDE_T2_E8_PTR = t2b ? static_cast<const void*>(t2) : nullptr;
+  tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, STREAM);
 }
 #endif
 

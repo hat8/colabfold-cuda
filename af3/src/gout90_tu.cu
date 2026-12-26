@@ -230,6 +230,13 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
   }
   const PG& p = *pg;
   const bool pk = (p.kvPack != nullptr);
+#if LF_O16_BYTES
+  if constexpr (!gridbias90::biased<PG>) if (gatherE8 && !k8 && !q8) {
+    if (!(ggFold && ggHacc && ggK136 && pk && !goE8)) { fprintf(stderr, "tu_launchGoutGin: O stored as bytes wants the packed 16-bit-sum form\n"); exit(1); }
+    static LF_TLS bool a = false; go(goutgGin90K<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true>, a, LayGG::K136_SMEM, p);
+    return;
+  }
+#endif
 #if LF_RF3_FUSE
   if constexpr (gridbias90::biased<PG>) {
     // Packing does not require HACC. Cover folded and explicit LN without
