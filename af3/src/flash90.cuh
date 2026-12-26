@@ -1712,6 +1712,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 }
                 const int qtp4 = (qt1 + 3) / 4;
                 p.items = qtp4 * rg4 * heads;
+#if LF_O16_BYTES
+                const bool doGatherE8_16 = GATE_OUT.wantGatherE8 && p.approx && p.outSc >= 16.f &&
+                                           (rows == (size_t)n) &&
+                                           (at == 0 ? (per >= rows || (per & 3) == 0) : GATE_OUT.gatherE8);
+                if (doGatherE8_16) {
+                  p.out = reinterpret_cast<uint8_t*>(out) + at * ors;
+                  p.out8 = true;
+                  GATE_OUT.gatherE8 = true;
+                }
+#endif
                 const int bh = bHintMode();
                 p.bHint = (uint8_t)((bh >= 2 || (bh == 1 && p.approx && n >= 768)) ? 1 : 0);
                 launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);

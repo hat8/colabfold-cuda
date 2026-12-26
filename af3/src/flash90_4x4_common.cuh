@@ -1125,6 +1125,37 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
         }
       }
     } else {
+#if defined(LF_FL16_4X4_TU) && LF_O16_BYTES != 0
+      if constexpr (APPROX) {
+        if (p.out8) {
+          uint32_t e0, e1, e2, e3;
+          if constexpr (VSUB) {
+            e0 = acc.packOutSubE8(0, side, inv, p.vShift);
+            e1 = acc.packOutSubE8(1, side, inv, p.vShift);
+            e2 = acc.packOutSubE8(2, side, inv, p.vShift);
+            e3 = acc.packOutSubE8(3, side, inv, p.vShift);
+          } else {
+            e0 = acc.packOutE8(0, side, inv);
+            e1 = acc.packOutE8(1, side, inv);
+            e2 = acc.packOutE8(2, side, inv);
+            e3 = acc.packOutE8(3, side, inv);
+          }
+          const uint32_t w0 = e0 | (e1 << 16), w1 = e2 | (e3 << 16);
+          const uint32_t s = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+          if (live && i < p.n) {
+            const uint2 out2 = (tig & 1) ? make_uint2(s, w1) : make_uint2(w0, s);
+            const int byteOff = ((tig >> 1) << 3) + ((tig & 1) << 4);
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * 32 + byteOff) = out2;
+            const uint32_t ao[4] = { acc.o[side], acc.o[2 + side], acc.o[4 + side], acc.o[6 + side] };
+            bad |= expCarry2_4(acc.sideMax(ao, side));
+            if (!isfinite(inv) || (ovfMask & (side ? (ovfBitLo << 1) : ovfBitLo))) { bad |= 0x80008000u; }
+            if constexpr (PIN_OVF) bad |= (ovfMask & 0x80008000u);
+          }
+          continue;
+        }
+      }
+#endif
       uint32_t r[4];
 #pragma unroll
       for (int et = 0; et < 4; ++et) {

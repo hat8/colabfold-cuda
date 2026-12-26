@@ -84,6 +84,7 @@ struct Params {
   uint8_t bHint = 0;         // (16b streamRows16_4x4K: 1 = bias L2 evict_last)
   uint8_t qHint = 0;         // (8b streamRows8_4x4K: 1 = Q L2 evict_first, 2 = + bias L2 evict_last)
   bool qBytes = false;       // (LF_Q16_BYTES: 16b Q stored as prescaled e4m3 SW32; wide GATED also stores gate x16 as e4m3)
+  bool out8 = false;         // (LF_O16_BYTES: 16b ungated row-attention output written as e4m3 in GATHER_E8 channel order)
   int qHp = 0;               // (head-major packed Q: row stride per head; 0 = interleaved [row][pos][4*D])
   float vShift = 0.f;        // (--approx 16b V shift folded into Wv; subtracted in writeOut4x4 after 1/l normalization)
   const uint8_t* gate8 = nullptr;   // (gated 4 x 4: qkvg's rows as bytes, a row [n][8 W], the gates e4m3 x16 in its last quarter's head)
