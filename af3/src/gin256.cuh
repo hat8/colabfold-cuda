@@ -468,6 +468,9 @@ struct Q16Params {
   int n, heads, stride, tiles, gate0;
   float vs, qs;              // the values' scale (GATE_OUT.vScale) and the queries' (1, or the attention's where its kernel adds Q K^T to the bias as it is)
   bool tr, swap;
+  // LF_Q16_BYTES (q16bytes.h, the wide form; gin256F16W128K alone): the queries times this and the gates times 16 stored as e4m3 through tm_b
+  float q8s = 0.f;
+  CUtensorMap tm_b;
 };
 
 #if LF_TRI90
@@ -913,14 +916,25 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
         uint8_t* sbuf = sStage + cw * 16384 + hh * 8192;
         const uint32_t sb_u = smem_u32(sbuf);
         const bool gate = p.qb && 64 * b64 >= p.gate0;
+#if LF_Q16_BYTES
+        const bool bytes = p.q8s != 0.f && (gate || 192 * b64 < p.gate0);
+        const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? (bytes ? p.q8s : p.qs) : bytes ? 16.f : 1.f;
+#else
         const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? p.qs : 1.f;
+#endif
         uint32_t hA[8], hB[8];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
           float b0 = 0.f, b1 = 0.f;
           if (gate) {
+#if LF_Q16_BYTES
+            const int gc = bytes ? 16 * (c >> 1) + 4 * q + 2 * (c & 1) : 8 * c + 2 * q;      // (bytesOrder's)
+            const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b64 - p.gate0) + gc);
+            b0 = bytes ? bv.x * 16.f : bv.x; b1 = bytes ? bv.y * 16.f : bv.y;
+#else
             const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b64 - p.gate0) + 8 * c + 2 * q);
             b0 = bv.x; b1 = bv.y;
+#endif
           }
           hA[c] = pack_h2(a[4 * c] * m + b0, a[4 * c + 1] * m + b1);
           hB[c] = pack_h2(a[4 * c + 2] * m + b0, a[4 * c + 3] * m + b1);
@@ -930,6 +944,26 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
           else asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         }
         named_bar_sync(bar, 128);
+#if LF_Q16_BYTES
+        if (bytes) {      // (64 columns x 64 rows of e4m3, 64 B swizzled, as ginw90F16K256 stores them)
+          const uint32_t sw64 = (uint32_t)((srow >> 1) & 3);
+          auto e4 = [&](uint32_t u, uint32_t v) -> uint32_t {
+            uint16_t x, y;
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(x) : "r"(u)); asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(y) : "r"(v));
+            return (uint32_t)x | ((uint32_t)y << 16);
+          };
+#pragma unroll
+          for (int c2 = 0; c2 < 2; ++c2) {
+            const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
+            stsm_x4(sb_u + (uint32_t)srow * 64u + ((gran ^ sw64) << 4), e4(hA[4 * c2], hA[4 * c2 + 1]), e4(hB[4 * c2], hB[4 * c2 + 1]),
+                    e4(hA[4 * c2 + 2], hA[4 * c2 + 3]), e4(hB[4 * c2 + 2], hB[4 * c2 + 3]));
+          }
+          fence_proxy_async();
+          named_bar_sync(bar, 128);
+          if (elect && wg0 < p.wRows) { tma_store_3d(&p.tm_b, sbuf, gate ? 64 * b64 + p.gate0 : 64 * b64, (int)wg0, 0); tma_commit(); }
+          return;
+        }
+#endif
 #pragma unroll
         for (int c2 = 0; c2 < 4; ++c2) {
           const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
@@ -993,25 +1027,46 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
 #endif
 }
 
+#if LF_Q16_BYTES
+inline LF_TLS bool Q8_WRITTEN = false;      // (gridIn256F16's last launch stored its queries and gates as bytes: its caller tells flash90, Q_BYTES)
+// The queries' and gates' weight rows in the order a register fragment needs to store rows of bytes: of each 16 columns, 8 cc + 2 q + e holds 4 q + 2 cc + e
+inline void bytesOrder(half* dst, const half* src, int NQ) {
+  const size_t row = CZ * sizeof(half);
+  for (int from : {0, 3 * (NQ / 4)})
+    for (int cc = 0; cc < 2; ++cc)
+      for (int q = 0; q < 4; ++q)
+        CK(cudaMemcpy2DAsync(dst + (size_t)(from + 8 * cc + 2 * q) * CZ, 16 * row, src + (size_t)(from + 4 * q + 2 * cc) * CZ, 16 * row, 2 * row, NQ / 4 / 16,
+                             cudaMemcpyDeviceToDevice, STREAM));
+}
+#endif
 inline bool gridIn256F16(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
-                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi, float vs, float qs) {
+                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi, float vs, float qs, float q8s = 0.f) {
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;
-  static LF_TLS std::map<const half*, half*> packed16;
+  static LF_TLS std::map<const half*, half*> packed16[2];
   static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { packed16.clear(); }); hooked = true; }
-  half*& w16 = packed16[Wq];
+  if (!hooked) { FORGET_HOOKS.push_back([] { packed16[0].clear(); packed16[1].clear(); }); hooked = true; }
+  static const bool w128On = true;
+  const bool useW128 = w128On && NQ == 1024 && smCount() >= 114 && (smCount() & 1) == 0 && whi >= rows;
+#if LF_Q16_BYTES
+  const bool bytes = q8s != 0.f && useW128 && gateBias;
+  Q8_WRITTEN = bytes;
+#else
+  constexpr bool bytes = false; (void)q8s;
+#endif
+  half*& w16 = packed16[bytes][Wq];
   if (!w16) {
     const half* km = ptc::kMajor(Wq, CZ, NQ);
     const half* kb = ptc::kMajor(Wb, CZ, 16);
     const size_t e = (size_t)NQ * CZ, eb = (size_t)16 * CZ;
     w16 = wpool<half>(e + (size_t)128 * CZ);
     CK(cudaMemcpyAsync(w16, km, e * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+#if LF_Q16_BYTES
+    if (bytes) bytesOrder(w16, km, NQ);
+#endif
     CK(cudaMemcpyAsync(w16 + e, kb, eb * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
     CK(cudaMemsetAsync(w16 + e + eb, 0, (size_t)112 * CZ * sizeof(half), STREAM));
   }
   using tc5a::map3;
-  static const bool w128On = true;
-  const bool useW128 = w128On && NQ == 1024 && smCount() >= 114 && (smCount() & 1) == 0 && whi >= rows;
   Q16Params p{};
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)CZ, (uint64_t)NQ + 128, 1}, {(uint64_t)CZ * 2, (uint64_t)(NQ + 128) * CZ * 2}, {64, useW128 ? 128u : 64u, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   const size_t wRows = whi < rows ? whi : rows;
@@ -1019,6 +1074,12 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
   p.pair = reinterpret_cast<const __nv_bfloat16*>(pair); p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
   p.q0 = q0; p.rows = rows; p.wRows = wRows;
   p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.gate0 = 3 * (NQ / 4); p.vs = vs; p.qs = qs;
+#if LF_Q16_BYTES
+  if (bytes) {
+    p.q8s = q8s;
+    p.tm_b = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)2 * NQ, wRows, 1}, {(uint64_t)2 * NQ, wRows * 2 * NQ}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+  }
+#endif
   if (useW128) {
     p.tiles = (int)((rows + W128_BM - 1) / W128_BM);
     static LF_TLS bool attrW128 = false;
@@ -1061,8 +1122,8 @@ inline bool gridIn256Use(int NQ, size_t rows, int heads) {
 }
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
-                      float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr) {
-  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs, qScaleLog2e > 0.f ? qScaleLog2e : 1.f);
+                      float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f) {
+  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs, qScaleLog2e > 0.f ? qScaleLog2e : 1.f, q8s);
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
   static std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
   static const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);

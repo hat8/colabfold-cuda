@@ -3675,14 +3675,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT.kvPack = kvPack;
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
+        const float q8s = LF_Q16_BYTES && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox() ? scale * LOG2E : 0.f;
         if (g256) {
           const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
           made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
                                   first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
-                                  tr && swapBias, first ? prs : SIZE_MAX, g256K8 || (D == 64 && vs != 1.f) ? (scale * LOG2E) : 0.f, vs, kvPack);
+                                  tr && swapBias, first ? prs : SIZE_MAX, g256K8 || (D == 64 && vs != 1.f) ? (scale * LOG2E) : 0.f, vs, kvPack, q8s);
+#if LF_Q16_BYTES
+          if (q8s != 0.f && tri90::Q8_WRITTEN) fl90::Q_BYTES = true;
+#endif
           if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
         } else {
-          const float q8s = LF_Q16_BYTES && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox() ? scale * LOG2E : 0.f;
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), C, 4 * Wd, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
                              tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s);
