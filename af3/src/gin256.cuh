@@ -778,7 +778,8 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
 }
 
 // 100% 16-bit wide m64n128k16 + CLUSTER=2 TMA multicast weights (BM=128 per CTA, 256 rows/cluster -> half the WGMMA issues and L2 weight reads).
-template <int NB128>
+// (BY: LF_Q16_BYTES's form, a kernel of its own: as a branch in this one it cost the other form 1.5 to 2% of Protenix-2's trunk)
+template <int NB128, bool BY = false>
 __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant__ Q16Params p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -915,9 +916,9 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
       auto storeHalf = [&](const float* a, int hh, int b64) {
         uint8_t* sbuf = sStage + cw * 16384 + hh * 8192;
         const uint32_t sb_u = smem_u32(sbuf);
-        const bool gate = p.qb && 64 * b64 >= p.gate0;
+        const bool gateCol = 64 * b64 >= p.gate0, gate = p.qb && gateCol;      // (Protenix-2's gates have no bias)
 #if LF_Q16_BYTES
-        const bool bytes = p.q8s != 0.f && (gate || 192 * b64 < p.gate0);
+        const bool bytes = BY && (gateCol || 192 * b64 < p.gate0);
         const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? (bytes ? p.q8s : p.qs) : bytes ? 16.f : 1.f;
 #else
         const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? p.qs : 1.f;
@@ -960,7 +961,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
           }
           fence_proxy_async();
           named_bar_sync(bar, 128);
-          if (elect && wg0 < p.wRows) { tma_store_3d(&p.tm_b, sbuf, gate ? 64 * b64 + p.gate0 : 64 * b64, (int)wg0, 0); tma_commit(); }
+          if (elect && wg0 < p.wRows) { tma_store_3d(&p.tm_b, sbuf, gateCol ? 64 * b64 + p.gate0 : 64 * b64, (int)wg0, 0); tma_commit(); }
           return;
         }
 #endif
@@ -1048,7 +1049,7 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
   static const bool w128On = true;
   const bool useW128 = w128On && NQ == 1024 && smCount() >= 114 && (smCount() & 1) == 0 && whi >= rows;
 #if LF_Q16_BYTES
-  const bool bytes = q8s != 0.f && useW128 && gateBias;
+  const bool bytes = q8s != 0.f && useW128;
   Q8_WRITTEN = bytes;
 #else
   constexpr bool bytes = false; (void)q8s;
@@ -1086,6 +1087,10 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
     if (!attrW128) {
       smemAttrNamed(gin256F16W128K<8>, (size_t)W128_SMEM, "tri90::gin256F16W128K<8>");
       CK(cudaFuncSetAttribute(gin256F16W128K<8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+#if LF_Q16_BYTES
+      smemAttrNamed(gin256F16W128K<8, true>, (size_t)W128_SMEM, "tri90::gin256F16W128K<8, bytes>");
+      CK(cudaFuncSetAttribute(gin256F16W128K<8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+#endif
       attrW128 = true;
     }
     int g = std::min((p.tiles + 1) & ~1, smCount() & ~1);
@@ -1096,6 +1101,9 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
     attr[0].id = cudaLaunchAttributeClusterDimension;
     attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
     cfg.attrs = attr; cfg.numAttrs = 1;
+#if LF_Q16_BYTES
+    if (bytes) { CK(cudaLaunchKernelEx(&cfg, gin256F16W128K<8, true>, p)); return true; }
+#endif
     CK(cudaLaunchKernelEx(&cfg, gin256F16W128K<8>, p));
     return true;
   }
