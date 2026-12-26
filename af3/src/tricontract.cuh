@@ -107,7 +107,8 @@ inline int bf16TileBig(bool nt, int m) {
 #ifndef LF_TC_BIG89_TILES
 #define LF_TC_BIG89_TILES 1
 #endif
-  if (LF_TC_BIG89_TILES && ccOf() == 89 && gemm16Sms() >= 100 && m >= 696 && m <= 1408) return m % 16 ? 20 : 18;
+  // (to 1,392: from 1,408 on oneChannelFrom's plan is the faster one, 1 to 2% of a 1,400-token trunk on MAIZE's L40S)
+  if (LF_TC_BIG89_TILES && ccOf() == 89 && gemm16Sms() >= 100 && m >= 696 && m < 1408) return m % 16 ? 20 : 18;
   return 0;
 }
 // A plane under 640 tokens there is a multiple of 16 as well (from 640 it is on every card): the odd multiples of 8 take 20 to 45% longer than the
