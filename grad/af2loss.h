@@ -270,48 +270,73 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
   const double tol = 12;
   for (int i = 0; i + 1 < L; ++i) {
     const double gap = (T.residueIndex[i + 1] - T.residueIndex[i]) == 1.0 ? 1 : 0;
+    mkCN[i] = ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * gap;
+    mkCACN[i] = ex[i * 14 + 1] * ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * gap;
+    mkCNCA[i] = ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * ex[(i + 1) * 14 + 1] * gap;
+    if (mkCN[i] == 0 && mkCACN[i] == 0 && mkCNCA[i] == 0) continue;
     const bool pro = T.aatype[i + 1] == AF2T_PRO;
     const double* ca = P(i, 1); const double* c = P(i, 2); const double* n = P(i + 1, 0); const double* ca2 = P(i + 1, 1);
-    lenCN[i] = dist(c, n, 1e-6); lenCAC[i] = dist(ca, c, 1e-6); lenNCA[i] = dist(n, ca2, 1e-6);
-    gtL[i] = pro ? AF2T_CN_LENGTH[1] : AF2T_CN_LENGTH[0]; sdL[i] = pro ? AF2T_CN_STDDEV[1] : AF2T_CN_STDDEV[0];
-    errCN[i] = std::sqrt(1e-6 + (lenCN[i] - gtL[i]) * (lenCN[i] - gtL[i]));
-    mkCN[i] = ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * gap;
-    sCN += mkCN[i] * std::max(0.0, errCN[i] - tol * sdL[i]); mCN += mkCN[i];
-    double u1[3], u2[3], u3[3];
-    for (int k = 0; k < 3; ++k) { u1[k] = (ca[k] - c[k]) / lenCAC[i]; u2[k] = (n[k] - c[k]) / lenCN[i]; u3[k] = (ca2[k] - n[k]) / lenNCA[i]; }
-    cos1[i] = u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2];
-    errCACN[i] = std::sqrt(1e-6 + (cos1[i] - AF2T_COS_CA_C_N[0]) * (cos1[i] - AF2T_COS_CA_C_N[0]));
-    mkCACN[i] = ex[i * 14 + 1] * ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * gap;
-    sCACN += mkCACN[i] * std::max(0.0, errCACN[i] - tol * AF2T_CN_STDDEV[0]); mCACN += mkCACN[i];   // (AF2's stddev, as written)
-    cos2[i] = -(u2[0] * u3[0] + u2[1] * u3[1] + u2[2] * u3[2]);
-    errCNCA[i] = std::sqrt(1e-6 + (cos2[i] - AF2T_COS_C_N_CA[0]) * (cos2[i] - AF2T_COS_C_N_CA[0]));
-    mkCNCA[i] = ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * ex[(i + 1) * 14 + 1] * gap;
-    sCNCA += mkCNCA[i] * std::max(0.0, errCNCA[i] - tol * AF2T_COS_C_N_CA[1]); mCNCA += mkCNCA[i];
+    lenCN[i] = dist(c, n, 1e-6);
+    double u2[3];
+    for (int k = 0; k < 3; ++k) u2[k] = (n[k] - c[k]) / lenCN[i];
+    if (mkCN[i] > 0) {
+      gtL[i] = pro ? AF2T_CN_LENGTH[1] : AF2T_CN_LENGTH[0]; sdL[i] = pro ? AF2T_CN_STDDEV[1] : AF2T_CN_STDDEV[0];
+      errCN[i] = std::sqrt(1e-6 + (lenCN[i] - gtL[i]) * (lenCN[i] - gtL[i]));
+      sCN += mkCN[i] * std::max(0.0, errCN[i] - tol * sdL[i]); mCN += mkCN[i];
+    }
+    if (mkCACN[i] > 0) {
+      lenCAC[i] = dist(ca, c, 1e-6);
+      double u1[3];
+      for (int k = 0; k < 3; ++k) u1[k] = (ca[k] - c[k]) / lenCAC[i];
+      cos1[i] = u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2];
+      errCACN[i] = std::sqrt(1e-6 + (cos1[i] - AF2T_COS_CA_C_N[0]) * (cos1[i] - AF2T_COS_CA_C_N[0]));
+      sCACN += mkCACN[i] * std::max(0.0, errCACN[i] - tol * AF2T_CN_STDDEV[0]); mCACN += mkCACN[i];   // (AF2's stddev, as written)
+    }
+    if (mkCNCA[i] > 0) {
+      lenNCA[i] = dist(n, ca2, 1e-6);
+      double u3[3];
+      for (int k = 0; k < 3; ++k) u3[k] = (ca2[k] - n[k]) / lenNCA[i];
+      cos2[i] = -(u2[0] * u3[0] + u2[1] * u3[1] + u2[2] * u3[2]);
+      errCNCA[i] = std::sqrt(1e-6 + (cos2[i] - AF2T_COS_C_N_CA[0]) * (cos2[i] - AF2T_COS_C_N_CA[0]));
+      sCNCA += mkCNCA[i] * std::max(0.0, errCNCA[i] - tol * AF2T_COS_C_N_CA[1]); mCNCA += mkCNCA[i];
+    }
   }
   out.bondCN = sCN / (mCN + 1e-6); out.angleCACN = sCACN / (mCACN + 1e-6); out.angleCNCA = sCNCA / (mCNCA + 1e-6);
   if (dx) {
     for (int i = 0; i + 1 < L; ++i) {
+      if (mkCN[i] == 0 && mkCACN[i] == 0 && mkCNCA[i] == 0) continue;
       const double* ca = P(i, 1); const double* c = P(i, 2); const double* n = P(i + 1, 0); const double* ca2 = P(i + 1, 1);
-      double vCN[3], vCAC[3], vNCA[3];
-      for (int k = 0; k < 3; ++k) { vCN[k] = n[k] - c[k]; vCAC[k] = ca[k] - c[k]; vNCA[k] = ca2[k] - n[k]; }
+      double vCN[3], vCAC[3] = {0, 0, 0}, vNCA[3] = {0, 0, 0};
+      for (int k = 0; k < 3; ++k) vCN[k] = n[k] - c[k];
       double gLenCN = 0;                                    // d / d lenCN, then the unit vectors' cotangents
       double gU1[3] = {0, 0, 0}, gU2[3] = {0, 0, 0}, gU3[3] = {0, 0, 0};
+      bool hasU1 = false, hasU2 = false, hasU3 = false;
       if (mkCN[i] > 0 && errCN[i] - tol * sdL[i] > 0) gLenCN += scale * mkCN[i] / (mCN + 1e-6) * (lenCN[i] - gtL[i]) / errCN[i];
       if (mkCACN[i] > 0 && errCACN[i] - tol * AF2T_CN_STDDEV[0] > 0) {
         const double g = scale * mkCACN[i] / (mCACN + 1e-6) * (cos1[i] - AF2T_COS_CA_C_N[0]) / errCACN[i];
-        for (int k = 0; k < 3; ++k) { gU1[k] += g * vCN[k] / lenCN[i]; gU2[k] += g * vCAC[k] / lenCAC[i]; }
+        for (int k = 0; k < 3; ++k) { vCAC[k] = ca[k] - c[k]; gU1[k] += g * vCN[k] / lenCN[i]; gU2[k] += g * vCAC[k] / lenCAC[i]; }
+        hasU1 = hasU2 = true;
       }
       if (mkCNCA[i] > 0 && errCNCA[i] - tol * AF2T_COS_C_N_CA[1] > 0) {
         const double g = scale * mkCNCA[i] / (mCNCA + 1e-6) * (cos2[i] - AF2T_COS_C_N_CA[0]) / errCNCA[i];
-        for (int k = 0; k < 3; ++k) { gU2[k] -= g * vNCA[k] / lenNCA[i]; gU3[k] -= g * vCN[k] / lenCN[i]; }
+        for (int k = 0; k < 3; ++k) { vNCA[k] = ca2[k] - n[k]; gU2[k] -= g * vNCA[k] / lenNCA[i]; gU3[k] -= g * vCN[k] / lenCN[i]; }
+        hasU2 = hasU3 = true;
       }
-      double a[3], b[3], cc[3];
-      unitBack(vCAC, lenCAC[i], gU1, a); unitBack(vCN, lenCN[i], gU2, b); unitBack(vNCA, lenNCA[i], gU3, cc);
-      for (int k = 0; k < 3; ++k) {
-        const double gCN = gLenCN * vCN[k] / lenCN[i] + b[k];        // d / d vCN
-        D(i + 1, 0)[k] += gCN; D(i, 2)[k] -= gCN;
-        D(i, 1)[k] += a[k]; D(i, 2)[k] -= a[k];
-        D(i + 1, 1)[k] += cc[k]; D(i + 1, 0)[k] -= cc[k];
+      if (gLenCN != 0 || hasU2) {
+        double b[3] = {0, 0, 0};
+        if (hasU2) unitBack(vCN, lenCN[i], gU2, b);
+        for (int k = 0; k < 3; ++k) {
+          const double gCN = (gLenCN != 0 ? gLenCN * vCN[k] / lenCN[i] : 0.0) + b[k];        // d / d vCN
+          D(i + 1, 0)[k] += gCN; D(i, 2)[k] -= gCN;
+        }
+      }
+      if (hasU1) {
+        double a[3]; unitBack(vCAC, lenCAC[i], gU1, a);
+        for (int k = 0; k < 3; ++k) { D(i, 1)[k] += a[k]; D(i, 2)[k] -= a[k]; }
+      }
+      if (hasU3) {
+        double cc[3]; unitBack(vNCA, lenNCA[i], gU3, cc);
+        for (int k = 0; k < 3; ++k) { D(i + 1, 1)[k] += cc[k]; D(i + 1, 0)[k] -= cc[k]; }
       }
     }
   }
