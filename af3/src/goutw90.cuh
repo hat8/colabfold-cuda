@@ -93,7 +93,14 @@ struct LayW {
   // need not exist. 256 bytes at 320 and at 448, and those two widths sit inside a kilobyte of the
   // budget at the occupancy above the one they run at.
   static constexpr int BAR_O = OB_O + C * 4;
-  static constexpr int SMEM  = BAR_O + (RG * STG + 1 + (WRES ? 0 : NWCOPY)) * 8 + 1024;
+  // 960, not 1024, for the alignment skew the kernel takes when it re-aligns smem_raw by hand.
+  // The declaration asks for 1024-byte alignment and the kernel re-aligns anyway because the
+  // request is not a guarantee - but the floor is 64 (PTX 5.4.5), and nvcc 13.0 does emit the
+  // request: `.extern .shared .align 1024 .b8 _ZN7goutw908smem_rawE[]`. A base that is a multiple
+  // of 64 makes the worst (1024 - (base & 1023)) & 1023 equal 960, never 1024, since a skew of
+  // 1024 would need a base one byte short of the boundary. The round-up below is unchanged; only
+  // the reserve stops claiming a case that cannot occur. (WARP, issue 5 #8100608227.)
+  static constexpr int SMEM  = BAR_O + (RG * STG + 1 + (WRES ? 0 : NWCOPY)) * 8 + 960;
   static constexpr int NTHR  = RG * 128;
   static_assert(SMEM <= 232448, "goutw90 shared memory - this width needs the streamed ring, not residency");
   static_assert(WD % 64 == 0, "goutw90: Wd is a multiple of 64 (the TMA box's k granularity)");
