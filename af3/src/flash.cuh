@@ -2760,14 +2760,14 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
 #if LF_GATE_OUT_SM12
-template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2, bool NOGATE = false>     // (NOGATE: go12's, O / l ungated)
+template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2, bool Q8 = false, bool NOGATE = false>     // (NOGATE: go12's, O / l ungated)
 #else
-template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2>
+template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2, bool Q8 = false>
 #endif
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* __restrict__ qkvg,
     const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride,
     half* __restrict__ out, int n, int NK, int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw,
-    unsigned* __restrict__ pvOvf, bool q8 = false) {   // q8: the queries are e4m3 already (GRID_Q8)
+    unsigned* __restrict__ pvOvf) {   // Q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   constexpr int D = 32, BK = 64, T = WARPS * RR * 32, BQ = WARPS * MT * 16, NT = 8, C8 = 8, C16 = 4;
   constexpr int SB = BQ * BK * 2 + 2 * RR * BK * 32;
@@ -2864,21 +2864,26 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
   __half2 mx[MT];
   {
     const size_t row = (row0 + rr < rows) ? (row0 + rr) : (rows - 1);
-    const float qs = scale * LOG2E;
     auto q4 = [&](int qi, int e) -> uint32_t {
       if (qi >= n) return 0u;
-#if LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 1200
-      if (q8) return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (row * n + qi) * (size_t)(4 * W)) + h * 32 + e);
+#if LF_GRID_Q8_DEVICE && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8H_SM89 && __CUDA_ARCH__ == 890))
+      if constexpr (Q8) {
+        (void)scale; (void)qBias;
+        return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (row * n + qi) * (size_t)(4 * W)) + h * 32 + e);
+      } else
 #endif
-      const half* p = qkvg + ((row * n + qi) * (size_t)(4 * W)) + h * 32 + e;
-      float2 a = __half22float2(*reinterpret_cast<const half2*>(p));
-      float2 c = __half22float2(*reinterpret_cast<const half2*>(p + 2));
-      if (qBias) {
-        a.x += qBias[h * 32 + e];     a.y += qBias[h * 32 + e + 1];
-        c.x += qBias[h * 32 + e + 2]; c.y += qBias[h * 32 + e + 3];
+      {
+        const float qs = scale * LOG2E;
+        const half* p = qkvg + ((row * n + qi) * (size_t)(4 * W)) + h * 32 + e;
+        float2 a = __half22float2(*reinterpret_cast<const half2*>(p));
+        float2 c = __half22float2(*reinterpret_cast<const half2*>(p + 2));
+        if (qBias) {
+          a.x += qBias[h * 32 + e];     a.y += qBias[h * 32 + e + 1];
+          c.x += qBias[h * 32 + e + 2]; c.y += qBias[h * 32 + e + 3];
+        }
+        const __half2 lo = __floats2half2_rn(a.x * qs, a.y * qs), hi = __floats2half2_rn(c.x * qs, c.y * qs);
+        return e4m3x2(asU32(lo)) | (e4m3x2(asU32(hi)) << 16);
       }
-      const __half2 lo = __floats2half2_rn(a.x * qs, a.y * qs), hi = __floats2half2_rn(c.x * qs, c.y * qs);
-      return e4m3x2(asU32(lo)) | (e4m3x2(asU32(hi)) << 16);
     };
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
@@ -3264,9 +3269,11 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   if ((ptx12 != 89 && ptx12 < 120) || !fitsSmem(B12)) return false;
   if (!attr12) {
     if (capturingNow()) return false;
-    smemAttr((flash8hSm12K<W12, MT12, RR12>), B12);
+    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, false>), B12);
+    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true>), B12);
 #if LF_GATE_OUT_SM12
-    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true>), B12);     // (go12's ungated form, beside it: the same footprint)
+    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, false, true>), B12);     // (go12's ungated form, beside it: the same footprint)
+    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, true>), B12);
 #endif
     attr12 = true;
   }
@@ -3280,14 +3287,18 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   const int sw12 = n >= 3500 ? 4 : 0;
 #if LF_GATE_OUT_SM12
   if (go12::GATE_OUT12.in) {            // (go12: no gate quarter was written - the same kernel, ungated)
-    flash8hSm12K<W12, MT12, RR12, 2, true><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
-        qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12, q8);
+    if (q8) flash8hSm12K<W12, MT12, RR12, 2, true, true><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
+        qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12);
+    else flash8hSm12K<W12, MT12, RR12, 2, false, true><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
+        qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12);
     go12::GATE_OUT12.att = true;
     return true;
   }
 #endif
-  flash8hSm12K<W12, MT12, RR12><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
-      qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12, q8);
+  if (q8) flash8hSm12K<W12, MT12, RR12, 2, true><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
+      qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12);
+  else flash8hSm12K<W12, MT12, RR12, 2, false><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
+      qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12);
   return true;
 }
 #endif
