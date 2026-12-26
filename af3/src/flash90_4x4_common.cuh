@@ -9,6 +9,7 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 }
 #include "flash90_kern.cuh"
 #include "flash90_long.h"
+#include "q16bytes.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1013,18 +1014,47 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
     if constexpr (GATED == 2) {
       const bool on = live && i < p.n;
       const size_t W2 = (size_t)p.heads * 32;
-      uint32_t gw[4] = {0u, 0u, 0u, 0u};
-      if (on) {
-        const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + ((size_t)(row0 + wg) * p.n + i) * 4 * W2 + 3 * W2 + h * 32 + tig * 8);
-        gw[0] = v.x; gw[1] = v.y; gw[2] = v.z; gw[3] = v.w;
-      }
-      lanes4x4w(tig, gw);
       uint32_t r[4];
+      if constexpr (LF_Q16_BYTES != 0 && APPROX) {
+        if (p.qBytes) {
+          uint2 gw = make_uint2(0u, 0u);
+          if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W2 + 6 * W2 + h * 32 + tig * 8);
+          gw = lanes4x4(tig, gw.x, gw.y);
 #pragma unroll
-      for (int et = 0; et < 4; ++et) {
-        const float2 fv = __half22float2(asH2(acc.o[2 * et + side])), gv = __half22float2(asH2(gw[et]));
-        const __nv_bfloat162 b = __floats2bfloat162_rn(fv.x * inv * gateF(gv.x), fv.y * inv * gateF(gv.y));
-        r[et] = *reinterpret_cast<const uint32_t*>(&b);
+          for (int et = 0; et < 4; ++et) {
+            const float2 fv = __half22float2(asH2(acc.o[2 * et + side]));
+            const uint32_t gh = (et & 2) ? gw.y : gw.x;
+            const float2 gv = e4x2f((et & 1) ? (gh >> 16) : (gh & 0xffffu));
+            const __nv_bfloat162 b = __floats2bfloat162_rn(fv.x * inv * gate16(gv.x), fv.y * inv * gate16(gv.y));
+            r[et] = *reinterpret_cast<const uint32_t*>(&b);
+          }
+        } else {
+          uint32_t gw[4] = {0u, 0u, 0u, 0u};
+          if (on) {
+            const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + ((size_t)(row0 + wg) * p.n + i) * 4 * W2 + 3 * W2 + h * 32 + tig * 8);
+            gw[0] = v.x; gw[1] = v.y; gw[2] = v.z; gw[3] = v.w;
+          }
+          lanes4x4w(tig, gw);
+#pragma unroll
+          for (int et = 0; et < 4; ++et) {
+            const float2 fv = __half22float2(asH2(acc.o[2 * et + side])), gv = __half22float2(asH2(gw[et]));
+            const __nv_bfloat162 b = __floats2bfloat162_rn(fv.x * inv * gateF(gv.x), fv.y * inv * gateF(gv.y));
+            r[et] = *reinterpret_cast<const uint32_t*>(&b);
+          }
+        }
+      } else {
+        uint32_t gw[4] = {0u, 0u, 0u, 0u};
+        if (on) {
+          const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + ((size_t)(row0 + wg) * p.n + i) * 4 * W2 + 3 * W2 + h * 32 + tig * 8);
+          gw[0] = v.x; gw[1] = v.y; gw[2] = v.z; gw[3] = v.w;
+        }
+        lanes4x4w(tig, gw);
+#pragma unroll
+        for (int et = 0; et < 4; ++et) {
+          const float2 fv = __half22float2(asH2(acc.o[2 * et + side])), gv = __half22float2(asH2(gw[et]));
+          const __nv_bfloat162 b = __floats2bfloat162_rn(fv.x * inv * gateF(gv.x), fv.y * inv * gateF(gv.y));
+          r[et] = *reinterpret_cast<const uint32_t*>(&b);
+        }
       }
       lanes4x4w(tig, r);
       if (on) {

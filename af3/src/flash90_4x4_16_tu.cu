@@ -207,11 +207,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         }
       } else if (pTid == 64) {
         int q0, row0, h; bool isTrip, isPair;
-        const uint32_t qDst = su(smem) + O_Q;
+        const bool qb = (LF_Q16_BYTES != 0) && APPROX && p.qBytes;
+        const uint32_t qB = qb ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
+        const uint32_t qDst = su(smem) + O_Q + (qb ? (uint32_t)(Q_TILE / 2) : 0u);
         for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
           if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
           const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
-          barExpect(qFull, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+          barExpect(qFull, isTrip ? (3u * qB) : (4u * qB));
           tma3(qDst,              &p.mq8, qFull, qC0, q0,          qR0);
           tma3(qDst + Q_TILE,     &p.mq8, qFull, qC0, q0 + BQ,     qR0);
           if constexpr (PAIR8) {
@@ -231,7 +233,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     } else if (pTid == 0) {
       uint32_t u = 0;
       int q0, row0, h; bool isTrip, isPair;
-      const uint32_t qDst = su(smem) + O_Q;
+      const bool qb = (LF_Q16_BYTES != 0) && APPROX && p.qBytes;
+      const uint32_t qB = qb ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
+      const uint32_t qDst = su(smem) + O_Q + (qb ? (uint32_t)(Q_TILE / 2) : 0u);
       for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
         const uint32_t stgBytes = IS_P8 ? (isPair ? (uint32_t)(2 * BIAS_B + 8 * KV_ROW) : (uint32_t)((isTrip ? 3 : 4) * BIAS_B + 4 * KV_ROW))
                                         : (isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG);
@@ -268,7 +272,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         for (int t = 0; t < tStart; ++t) issueKV(t);
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
-        barExpect(qFull, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+        barExpect(qFull, isTrip ? (3u * qB) : (4u * qB));
         tma3(qDst,              &p.mq8, qFull, qC0, q0,          qR0);
         tma3(qDst + Q_TILE,     &p.mq8, qFull, qC0, q0 + BQ,     qR0);
         if constexpr (PAIR8) {
@@ -333,7 +337,76 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    if (!p.qPre) {
+    bool decodedQ8 = false;
+    if constexpr (LF_Q16_BYTES != 0 && APPROX) {
+      if (p.qBytes) {
+        decodedQ8 = true;
+        auto loadQ8Row4 = [&](uint32_t tileOff, int rowInTile, uint2 (&e)[2]) __attribute__((always_inline)) {
+          const uint8_t* src = smem + tileOff + 8192u + (uint32_t)rowInTile * 2048u;
+#pragma unroll
+          for (int rr = 0; rr < 2; ++rr) {
+            const int r = warp * 16 + g + rr * 8;
+            const uint32_t off = (uint32_t)r * 32u + ((((uint32_t)tig >> 1) ^ (((uint32_t)r >> 2) & 1u)) << 4) + (((uint32_t)tig & 1u) << 3);
+            e[rr] = *reinterpret_cast<const uint2*>(src + off);
+          }
+        };
+        auto storeQ8Row4 = [&](uint32_t tileOff, int rowInTile, const uint2 (&e)[2]) __attribute__((always_inline)) {
+          uint8_t* dst = smem + tileOff + (uint32_t)rowInTile * 4096u;
+#pragma unroll
+          for (int rr = 0; rr < 2; ++rr) {
+            const int r = warp * 16 + g + rr * 8;
+            const uint32_t off = (uint32_t)r * 64u + ((((uint32_t)tig) ^ (((uint32_t)r >> 1) & 3u)) << 4);
+            uint32_t h0, h1, h2, h3;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0) : "h"((uint16_t)(e[rr].x & 0xffffu)));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1) : "h"((uint16_t)(e[rr].x >> 16)));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(e[rr].y & 0xffffu)));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h3) : "h"((uint16_t)(e[rr].y >> 16)));
+            *reinterpret_cast<uint4*>(dst + off) = make_uint4(h0, h1, h2, h3);
+          }
+        };
+        if constexpr (QWG) {
+          if (PAIR8 != 1 && isTrip) {
+            uint2 e0[2], e1[2], e2[2];
+            loadQ8Row4(O_Q,               wg, e0);
+            loadQ8Row4(O_Q + Q_TILE,      wg, e1);
+            loadQ8Row4(O_Q + 2u * Q_TILE, wg, e2);
+            asm volatile("barrier.cta.sync 5, 512;\n" ::: "memory");
+            storeQ8Row4(O_Q,               wg, e0);
+            storeQ8Row4(O_Q + Q_TILE,      wg, e1);
+            storeQ8Row4(O_Q + 2u * Q_TILE, wg, e2);
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            asm volatile("barrier.cta.sync 5, 512;\n" ::: "memory");
+          } else {
+            const uint32_t qWgOff = O_Q + (uint32_t)wg * Q_TILE;
+            uint2 e0[2], e1[2], e2[2], e3[2];
+            loadQ8Row4(qWgOff, 0, e0); storeQ8Row4(qWgOff, 0, e0);
+            loadQ8Row4(qWgOff, 1, e1); storeQ8Row4(qWgOff, 1, e1);
+            loadQ8Row4(qWgOff, 2, e2);
+            loadQ8Row4(qWgOff, 3, e3);
+            asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+            storeQ8Row4(qWgOff, 2, e2);
+            storeQ8Row4(qWgOff, 3, e3);
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+          }
+        } else {
+          uint2 e0[2], e1[2];
+          loadQ8Row4(O_Q,               wg, e0);
+          loadQ8Row4(O_Q + Q_TILE,      wg, e1);
+          asm volatile("barrier.cta.sync 5, 512;\n" ::: "memory");
+          storeQ8Row4(O_Q,               wg, e0);
+          storeQ8Row4(O_Q + Q_TILE,      wg, e1);
+          loadQ8Row4(O_Q + 2u * Q_TILE, wg, e0);
+          if (!isTrip) loadQ8Row4(O_Q + 3u * Q_TILE, wg, e1);
+          asm volatile("barrier.cta.sync 5, 512;\n" ::: "memory");
+          storeQ8Row4(O_Q + 2u * Q_TILE, wg, e0);
+          if (!isTrip) storeQ8Row4(O_Q + 3u * Q_TILE, wg, e1);
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+        }
+      }
+    }
+    if (!decodedQ8 && !p.qPre) {
       if constexpr (QWG) {
         if (PAIR8 != 1 && isTrip) {
           if constexpr (BS3) {
@@ -751,6 +824,10 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   static const int fl16KvFirst = 1;
   static const int fl16_3w = (sms >= 132 ? 1 : 0);
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
+  if (p.qBytes && (!LF_Q16_BYTES || !useApprox)) {
+    fprintf(stderr, "flash90_4x4: p.qBytes requires LF_Q16_BYTES && useApprox (n=%d, outSc=%g)\n", p.n, p.outSc);
+    exit(1);
+  }
   const int grid = std::min(p.items, sms);
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   st.kvFirst = (fl16_3w >= 2 || (fl16_3w == 1 && useApprox)) ? 3 : fl16KvFirst;
