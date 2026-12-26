@@ -55,7 +55,7 @@ void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void
   gApprox = approx;
   gPvOvf = pvOvf;
 #if LF_Q16_BYTES == 2
-  qkvg = q16bWiden(qkvg, n, heads);
+  qkvg = q16bWiden(qkvg, n, heads, rows);
 #endif
   if (irs) {                          // (runStrided)
     if (GATE_OUT.in) { fprintf(stderr, "flash90: a strided grid under GATE_OUT\n"); lfExit(1); }

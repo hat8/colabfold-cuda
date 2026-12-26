@@ -25,6 +25,7 @@ template <int C> __host__ __device__ constexpr int smemBytes() {
 static_assert(smemBytes<320>() <= 232448 && smemBytes<384>() <= 232448 &&
               smemBytes<448>() <= 232448 && smemBytes<512>() <= 232448, "ginw90 shared memory");
 
+#include "q16bytes.h"
 struct Params {
   CUtensorMap tm_w;
   CUtensorMap tm_o;
@@ -44,6 +45,7 @@ struct Params {
   bool tr, swap;
   CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
   uint8_t* kvPack = nullptr;
+  float q8s = 0.f;             // (LF_Q16_BYTES: ginw90F16K256 with f16 sums stores the queries times this as e4m3, tm_vt, in the 8-bit mode's place)
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -1689,6 +1691,27 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
         else { tma_wait_read1(); }
       }
       named_bar_sync(bar, 128);
+#if LF_Q16_BYTES
+      if (p.q8s != 0.f && col0 < C) {      // (64 columns x 64 rows of e4m3, 64 B swizzled, as ginw90K256's epilogue stores them)
+        const uint32_t qs = pack_h2(p.q8s, p.q8s), sw64 = (uint32_t)((srow >> 1) & 3);
+        auto e4 = [&](uint32_t a, uint32_t b_) -> uint32_t {
+          uint16_t u, v;
+          asm("mul.rn.f16x2 %0, %0, %1;\n" : "+r"(a) : "r"(qs)); asm("mul.rn.f16x2 %0, %0, %1;\n" : "+r"(b_) : "r"(qs));
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(u) : "r"(a)); asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(v) : "r"(b_));
+          return (uint32_t)u | ((uint32_t)v << 16);
+        };
+#pragma unroll
+        for (int c2 = 0; c2 < 2; ++c2) {
+          const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
+          stsm_x4(sb_u + (uint32_t)srow * 64u + ((gran ^ sw64) << 4), e4(hA[4 * c2], hA[4 * c2 + 1]), e4(hB[4 * c2], hB[4 * c2 + 1]),
+                  e4(hA[4 * c2 + 2], hA[4 * c2 + 3]), e4(hB[4 * c2 + 2], hB[4 * c2 + 3]));
+        }
+        fence_proxy_async();
+        named_bar_sync(bar, 128);
+        if (elect) { tma_store_3d(&p.tm_vt, sbuf, col0, (int)wg0, 0); tma_commit(); }
+        return;
+      }
+#endif
 #pragma unroll
       for (int c2 = 0; c2 < 4; ++c2) {
         const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
@@ -1975,7 +1998,7 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
 
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
-                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr) {
+                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f) {
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
   const int CP = (C + 127) & ~127;
   const int NQp = 4 * CP;
@@ -2009,6 +2032,13 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       p.tr = tr; p.swap = swap; p.vs = vs;
       const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
       static const bool hacc = haccAllowed();
+#if LF_Q16_BYTES
+      if (q8s != 0.f) {
+        if (!hacc) { fprintf(stderr, "ginw90: queries as bytes asked of the 32-bit sums\n"); lfExit(1); }
+        p.q8s = q8s;
+        p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * NQ), wRows, 1}, {(uint64_t)(2 * NQ), wRows * 2 * NQ}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+      }
+#endif
 #if defined(LF_AF3_MAIN_TU)
       if (!hacc) {      // 32-bit sums: the warpgroups take 128-column blocks in turns
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
