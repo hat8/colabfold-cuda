@@ -3474,13 +3474,13 @@ inline void gemm16Order(int m, int n, int (&want)[4]) {
   std::stable_sort(o, o + 4, [&](int a, int b) { return cost(a) < cost(b); });
   std::copy(o, o + 4, want);
 }
-inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, int lda, const half* B, int ldb, half* Cm, int ldc,
-                     int first) {
+inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, int lda, const void* B, int ldb, void* Cm, int ldc,
+                     int first, cudaDataType ty = CUDA_R_16F, float beta = 0.f) {
   if (!LF_F16_LT || !(ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128))) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int>, Plan> plans;
-  const auto key = std::make_tuple(tb, m, n, k, lda, ldb, ldc, first);
+  static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int, int>, Plan> plans;
+  const auto key = std::make_tuple(tb, m, n, k, lda, ldb, ldc, first, (int)ty);
   auto it = plans.find(key);
   if (ccOf() == 89 && it == plans.end() && capturingNow()) return false;      // (no new handle or plan inside a capture)
   if (!lt) CB(cublasLtCreate(&lt));
@@ -3489,9 +3489,9 @@ inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, i
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     const cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
-    CB(cublasLtMatrixLayoutCreate(&pl.a, CUDA_R_16F, m, k, lda));
-    CB(cublasLtMatrixLayoutCreate(&pl.b, CUDA_R_16F, tb ? n : k, tb ? k : n, ldb));
-    CB(cublasLtMatrixLayoutCreate(&pl.c, CUDA_R_16F, m, n, ldc));
+    CB(cublasLtMatrixLayoutCreate(&pl.a, ty, m, k, lda));
+    CB(cublasLtMatrixLayoutCreate(&pl.b, ty, tb ? n : k, tb ? k : n, ldb));
+    CB(cublasLtMatrixLayoutCreate(&pl.c, ty, m, n, ldc));
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     size_t ws = 0;
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
@@ -3523,9 +3523,17 @@ inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, i
   // (a plan is one shape's and its pointers move: the outer product's second chunk of rows starts 64 bytes off a 256-byte line, KITE)
   const auto off = [](const void* p, uint32_t a) { return a > 1 && (uintptr_t)p % a != 0; };
   if (off(A, pl.al[0]) || off(B, pl.al[1]) || off(Cm, pl.al[2]) || off(Cm, pl.al[3])) return false;
-  const float zero = 0.f;
-  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &zero, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
+  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &beta, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
   return true;
+}
+// The wide tracks' square bf16 projections (the pair attention's output) on a large RTX 50 or RTX PRO card, from 170,000 pairs: tile 24
+// (256 x 128) where cuBLAS takes 64 x 64. An RTX PRO 6000 at 262,144 to 1,016,064 pairs: 320 channels 20 to 21% less, 256 6 to 7%; at 384 and
+// more cuBLAS takes 24 itself, and under 170,000 it is not offered. --define=LF_BF16_LIN12=0: off
+#ifndef LF_BF16_LIN12
+#define LF_BF16_LIN12 1
+#endif
+inline bool bf16Lin24(size_t rows, int in, int out) {
+  return LF_BF16_LIN12 && in == out && (out == 256 || out == 320) && rows >= 170000 && rows <= INT_MAX && ccOf() == 120 && gemm16Sms() >= 150;
 }
 // the projections that take a tile of cuBLASLt's. A small card (an RTX PRO 4000): every wide one from 1,000 rows. On an RTX PRO 6000 cuBLAS
 // picks tile 23 or 24 by itself for most of those, and 20 is 2-12% behind it (OpenDDE's trunk +1.0%, its diffusion +4.0%): left are
@@ -3576,6 +3584,9 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
     if (!transposed && beta == 0.f && LF_F16_LT && (ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && gemm16LtLinear(rows, in, out) &&
         gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out,
                  gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) ? 0 : gemm16First(out, (int)rows))) return;
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<TY, __nv_bfloat16>)
+    if (!transposed && bf16Lin24(rows, in, out) &&
+        gemm16Lt(false, out, (int)rows, in, alpha, Wp, out, X, in, Y, out, 24, CUDA_R_16BF, beta)) return;
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,
@@ -3589,6 +3600,12 @@ template <class T, class TY>
 void linearStrided(const T* X, size_t ldx, size_t sx, TY* Y, size_t ldy, size_t sy, int rows, int batch, int in,
                    int out, const std::string& w, float beta = 0.f) {
   static_assert(!std::is_same_v<T, float>, "the f16 path's");
+  // (the blocks one after another in both: one product of all their rows, where that takes the better tile)
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<TY, __nv_bfloat16>)
+    if (ldx == (size_t)in && ldy == (size_t)out && sx == (size_t)rows * in && sy == (size_t)rows * out && bf16Lin24((size_t)rows * batch, in, out)) {
+      linear<T, TY>(X, Y, (size_t)rows * batch, in, out, w, false, beta);
+      return;
+    }
   const float one = 1.f;
   const void* Wp;
   if constexpr (std::is_same_v<T, __nv_bfloat16>) Wp = Wbf(w);
