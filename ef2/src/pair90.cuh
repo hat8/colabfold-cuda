@@ -2812,12 +2812,17 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 
 // MODE: 0 = plain 2x64 tiles, 1 = packed tail (FTailParams), 2 = direct 8x16 right-edge tiles (FEdgeParams, no pack/unpack)
 // E8P: false = FP16 W_p (64-col on EDGE borrowing sX+48K via xRead, 32-col otherwise); true = FP8 W_p (64-col 2x32KB in sW for all MODE)
+// The full tiles' 8-bit form fetches its next product early (DANIAL): 1, where the last wave is split in halves; 2, at every length
+// (H100, 8-bit trunk, 400 to 1,216 tokens: -0.3% on average, -0.6 to +0.2%, the same bytes).
+#ifndef LF_EF2_EARLYX
+#define LF_EF2_EARLYX 2
+#endif
 template <int MODE, typename P, bool E8P = false, bool P8 = false, bool EARLY_X = false, bool FAST_LN = false>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p) {
 #if LF_TRI90
   constexpr bool TAIL = MODE == 1, EDGE = MODE == 2, WIDE64 = E8P || EDGE, BORROW_X = !E8P && EDGE;
   static_assert(!P8 || E8P);
-  static_assert(!EARLY_X || (EDGE && P8), "EARLY_X requires FP8 EDGE layout");
+  static_assert(!EARLY_X || (!TAIL && P8), "EARLY_X requires a non-tail FP8 layout");
   constexpr int FX_WG = P8 ? 16384 : 32768, FX_BOX = P8 ? 4096 : 8192;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // 64 KB: prod in Phase 1; e4m3 LN(z) [0..32KB] + W2 slot 1 [32..48KB] in Phase 2
@@ -2861,20 +2866,26 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           // H100A fe9927c: Phase 2 uses only sX[0..48 KiB), so once Phase 1 finishes (m1Done),
           // stage WG1's next 16 KiB of prod8 in sX[48..64 KiB) during the transition!
           if (it > 0) mbar_wait(m1Done, (it - 1) & 1);
-          const TileAt at = tileAt(tile, p.half0, p.tiles_j, p.body_tiles, p.eh);
+          TileAt at;
+          if constexpr (EDGE) at = tileAt(tile, p.half0, p.tiles_j, p.body_tiles, p.eh);
+          else at = tileAt(tile, p.half0, p.tiles_j);
           const bool isEdge = at.edge;
           const int i0 = at.i0, j0 = at.j0;
 #pragma unroll
           for (int pass = 0; pass < 2; ++pass) {
             if (pass && it > 0) mbar_wait(xEmpty, (it - 1) & 1);
             const int c = 1 - pass;
+            // A split task is last on this CTA. WG1 only keeps barriers and never waits on xRead.
+            if constexpr (!EDGE) if (c && p.half0 && tile >= p.half0) continue;
             uint64_t* ready = c ? xRead : xFull;
             mbar_expect(ready, 16384);
 #pragma unroll
             for (int cb = 0; cb < 4; ++cb) {
               uint8_t* dst = sX + c * 49152 + cb * 4096;
-              if (isEdge) tma_load_3d(dst, &p.tm_xe, ready, j0, i0 + p.eh / 2 * c, 64 * cb);
-              else tma_load_3d(dst, &p.tm_x, ready, j0, i0 + c, 64 * cb);
+              if constexpr (EDGE) {
+                if (isEdge) { tma_load_3d(dst, &p.tm_xe, ready, j0, i0 + p.eh / 2 * c, 64 * cb); continue; }
+              }
+              tma_load_3d(dst, &p.tm_x, ready, j0, i0 + c, 64 * cb);
             }
           }
           continue;
@@ -3554,7 +3565,10 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
       if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)F_SMEM, "tri90::triOutTrans90K<e8,p8>");
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
     };
-    if constexpr (fastLn) launchP(triOutTrans90K<0, FParams, true, true, false, true>);
+    if constexpr (fastLn) {
+      if (LF_EF2_EARLYX && sms == 132 && (p.half0 || LF_EF2_EARLYX == 2)) launchP(triOutTrans90K<0, FParams, true, true, true, true>);
+      else                       launchP(triOutTrans90K<0, FParams, true, true, false, true>);
+    }
     else                  launchP(triOutTrans90K<0, FParams, true, true, false, false>);
     return true;
   }
