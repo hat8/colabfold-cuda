@@ -11,17 +11,43 @@
 // about the same time and all but the first read them from the L2. The blocks past q x groups share the last rows of every group
 // (R1 on), reloading the weights where they pass from one group to the next.
 #pragma once
+#ifndef LF_GLU90_RES_FAST
+#define LF_GLU90_RES_FAST 1
+#endif
 namespace glu90 {
 // (ResForm and ParamsR: glu90.cuh)
 template <int C, int FORM> struct ResLay {
   static constexpr bool F16 = FORM == RES16;
   static constexpr int EB = F16 ? 2 : 1, KB = 128 / EB;               // bytes a value, channels a 128-byte box row
   static constexpr int N = !F16 || C <= 320 ? 256 : 128, M = 64 * (256 / N), KCH = (C + KB - 1) / KB;
+#if LF_GLU90_RES_FAST
+  // Keep C=320's four bf16 stages (spare 1792 B hold ca/cb/ba, not bb); widen
+  // C=384/448 rings to 6/5 stages for bf16 while leaving FP8 (NS=8) untouched.
+  static constexpr int NS = F16 ? (C == 384 ? 6 : C == 448 ? 5 : 4) : 8;
+  static constexpr int COEFFS = F16 ? (C == 320 ? 3 : 4) : 0;
+  static constexpr int WB = KCH * N * 128, XB = M * 128, OB = FORM == RES8OUT8 ? 8192 : 16384;
+  static constexpr int X0 = WB, O0 = X0 + NS * XB, B0 = O0 + 2 * OB;
+  static constexpr int P0 = B0 + 256, PB = COEFFS * (N / 2) * sizeof(float), BYTES = P0 + PB + 1024;
+  static_assert((2 * NS + 3) * sizeof(uint64_t) <= 256, "glu90 resident barriers");
+  static_assert(BYTES <= 232448, "glu90 resident shared memory, including alignment reserve");
+#else
   static constexpr int NS = F16 ? 4 : 8, WB = KCH * N * 128, XB = M * 128, OB = FORM == RES8OUT8 ? 8192 : 16384;
   static constexpr int X0 = WB, O0 = X0 + NS * XB, B0 = O0 + 2 * OB, BYTES = B0 + 1024 + 256;
+#endif
 };
 static_assert(ResLay<320, RES16>::BYTES <= 232448 && ResLay<512, RES16>::BYTES <= 232448 && ResLay<512, RES8>::BYTES <= 232448, "glu90 resident shared memory");
 #if LF_GLU90
+#if LF_GLU90_RES_FAST
+// Explicit per-column shared loads keep the front end from hoisting all the
+// coefficients into registers alongside acc[128]. The pair is reused for both
+// row halves before advancing j. No float arithmetic or conversion here.
+G90_DEVI float2 resCoeff(const float* p) {
+  float2 v;
+  asm volatile("ld.volatile.shared.v2.f32 {%0, %1}, [%2];\n"
+               : "=f"(v.x), "=f"(v.y) : "r"(su32(p)) : "memory");
+  return v;
+}
+#endif
 template <int SD> G90_DEVI void mma128(float* d, uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
     asm volatile("wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, %64, %65, 0, 1, 1, 0, 0;\n"
@@ -67,12 +93,30 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
   const int wg = threadIdx.x / 128, t = threadIdx.x % 128;
   if (threadIdx.x == 0) {
     for (int i = 0; i < NS; ++i) { mbar_init(&full[i], 1); mbar_init(&empty[i], 1); }
-    mbar_init(&order[0], 1); mbar_init(&order[1], 1); mbar_init(wbar, 1);
+    mbar_init(&order[0], 1); mbar_init(&order[1], 1);
+#if LF_GLU90_RES_FAST
+    // All producer lanes publish their generic shared stores through wbar.
+    // Lane 0's expect_tx is its arrival; the other 127 lanes arrive below.
+    mbar_init(wbar, L::F16 ? 128 : 1);
+#else
+    mbar_init(wbar, 1);
+#endif
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+#if LF_GLU90_RES_FAST
+  // Same CTA register pool as 40/232: 128*24 + 256*240 == 384*168 (bf16 only).
+  if constexpr (L::F16) {
+    if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
+    else         asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
+  } else {
+    if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    else         asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
+  }
+#else
   if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
   else         asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
+#endif
   const int own = p.q * p.groups, id = blockIdx.x;
   // this block's segments: (group, first row tile, stride, count); one, or the leftover blocks' stretch of every group's tail
   const int tail = p.tiles_m - p.R1;
@@ -89,6 +133,17 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
     const int T = g / (BN / N), sub = (g % (BN / N)) * 64;     // glu90KOpt's 256-column tile, and the 64 hidden columns of it
     const int na = T * BN + sub, nb = na + HN, hcol = T * HN + sub;
     if (wg == 0) {
+#if LF_GLU90_RES_FAST
+      if constexpr (L::F16) {
+        float* coeff = reinterpret_cast<float*>(smem + L::P0);
+#pragma unroll
+        for (int v = t; v < L::COEFFS * H; v += 128) {
+          const int col = (v % (2 * H) < H ? na : nb) + v % H;
+          coeff[v] = __ldg((v < 2 * H ? p.colsum : p.bias) + col);
+        }
+        if (t != 0) mbar_arrive(wbar);
+      }
+#endif
       if (t == 0) {
         mbar_expect(wbar, L::WB);
         for (int k = 0; k < KCH; ++k)
@@ -97,12 +152,25 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
             tma3(smem + k * N * 128 + (H + h) * 128, &p.tm_w, wbar, k * L::KB, nb + h);
           }
         uint32_t seq = tl * KCH;
+#if LF_GLU90_RES_FAST
+        uint32_t slot = seq % NS, phase = (seq / NS) & 1;
+#endif
         for (int i = 0; i < cnt; ++i)
           for (int k = 0; k < KCH; ++k, ++seq) {
+#if LF_GLU90_RES_FAST
+            // Non-power-of-two rings divide once per segment, not per chunk.
+            constexpr bool cursor = (NS & (NS - 1)) != 0;
+            const uint32_t s = cursor ? slot : seq % NS;
+            mbar_wait(&empty[s], (cursor ? phase : (seq / NS) & 1) ^ 1);
+#else
             const uint32_t s = seq % NS;
             mbar_wait(&empty[s], ((seq / NS) & 1) ^ 1);
+#endif
             mbar_expect(&full[s], L::XB);
             tma3(smem + L::X0 + s * L::XB, &p.tm_x, &full[s], k * L::KB, (m0 + i * step) * M);
+#if LF_GLU90_RES_FAST
+            if constexpr (cursor) { if (++slot == NS) { slot = 0; phase ^= 1; } }
+#endif
           }
       }
       tl += cnt;
@@ -117,10 +185,19 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
         mbar_wait(&order[cw], (mine & 1) ^ (cw == 0 ? 1u : 0u));
         const uint32_t seq0 = tl * KCH;
         int prev = -1;
+#if LF_GLU90_RES_FAST
+        uint32_t slot = seq0 % NS, phase = (seq0 / NS) & 1;
+#endif
 #pragma unroll
         for (int k = 0; k < KCH; ++k) {
+#if LF_GLU90_RES_FAST
+          constexpr bool cursor = (NS & (NS - 1)) != 0;
+          const uint32_t seq = seq0 + k, s = cursor ? slot : seq % NS;
+          mbar_wait(&full[s], cursor ? phase : (seq / NS) & 1);
+#else
           const uint32_t seq = seq0 + k, s = seq % NS;
           mbar_wait(&full[s], (seq / NS) & 1);
+#endif
           asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
           const uint32_t xa = su32(smem + L::X0 + s * L::XB), wa = su32(smem + k * N * 128);
           if (k == 0) resChunk<L, true, 4>(acc, xa, wa);
@@ -132,9 +209,25 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
             if (t == 0) mbar_arrive(&empty[prev]);
           }
           prev = (int)s;
+#if LF_GLU90_RES_FAST
+          if constexpr (cursor) { if (++slot == NS) { slot = 0; phase ^= 1; } }
+#endif
         }
         // (the other consumer's products follow these at once: its turn is given before the last group is waited for)
         if (t == 0) mbar_arrive(&order[1 - cw]);
+#if LF_GLU90_RES_FAST
+        // Independent of acc: issue the row-stat reads while the final MMA is
+        // in flight. Do not touch any accumulator before wait_group/fence_regs.
+        float2 stats0[M / 64], stats1[M / 64];
+        if constexpr (L::F16) {
+#pragma unroll
+          for (int h = 0; h < M / 64; ++h) {
+            const long long r = row + h * 64 + w * 16 + l / 4;
+            stats0[h] = r < p.rows ? __ldg(p.stats + r) : make_float2(0.f, 0.f);
+            stats1[h] = r + 8 < p.rows ? __ldg(p.stats + r + 8) : make_float2(0.f, 0.f);
+          }
+        }
+#endif
         asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
         if (t == 0) mbar_arrive(&empty[prev]);
         ++mine;
@@ -142,6 +235,34 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
         if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
         if constexpr (L::F16) {
+#if LF_GLU90_RES_FAST
+          const int rl = w * 16 + l / 4;
+          const uint32_t sw = (uint32_t)(rl & 7) << 3;
+          const float* coeff = reinterpret_cast<const float*>(smem + L::P0);
+#pragma unroll
+          for (int j = 0; j < H / 8; ++j) {
+            const int c = 8 * j + 2 * (l % 4);
+            const float2 ca = resCoeff(coeff + c), cb = resCoeff(coeff + H + c);
+            const float2 ba = resCoeff(coeff + 2 * H + c);
+            const float2 bb = L::COEFFS == 4 ? resCoeff(coeff + 3 * H + c)
+                                             : __ldg(reinterpret_cast<const float2*>(p.bias + nb + c));
+#pragma unroll
+            for (int h = 0; h < M / 64; ++h) {
+              const float* ac = acc + 64 * h;
+              float hv[4];
+#pragma unroll
+              for (int e = 0; e < 4; ++e) {
+                const float2 st = e < 2 ? stats0[h] : stats1[h];
+                const float csa = (e & 1) ? ca.y : ca.x, csb = (e & 1) ? cb.y : cb.x, bia = (e & 1) ? ba.y : ba.x, bib = (e & 1) ? bb.y : bb.x;
+                const float ya = fmaf(st.y, ac[4 * j + e] - st.x * csa, bia), yb = fmaf(st.y, ac[4 * (j + H / 8) + e] - st.x * csb, bib);
+                hv[e] = ya * sigm(ya) * yb;
+              }
+              __nv_bfloat16* box = outs + (c / 64 + h) * 64 * 64;
+              *reinterpret_cast<uint32_t*>(box + rl * 64 + ((uint32_t)(c & 63) ^ sw)) = pack_bf16(hv[0], hv[1]);
+              *reinterpret_cast<uint32_t*>(box + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw)) = pack_bf16(hv[2], hv[3]);
+            }
+          }
+#else
 #pragma unroll
         for (int h = 0; h < M / 64; ++h) {
           const int rl = w * 16 + l / 4;
@@ -170,6 +291,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
             *reinterpret_cast<uint32_t*>(box + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw)) = pack_bf16(hv[2], hv[3]);
           }
         }
+#endif
         } else {
           const int rl = w * 16 + l / 4;
 #pragma unroll
