@@ -11,14 +11,15 @@
 // FP16-F32 via Hybrid QKV).
 //
 // Compile-time scope bitmask (-DLF_MXFP8_DIFF2_SM12=<mask>):
-//   0 : compiled out (default until FoldBench scores the wide models; 0-diff pure-SASS opt-out)
+//   0 : compiled out
+//   Under 114 SMs only bit 1 runs: on an RTX PRO 4000 (70 SMs) bit 0 is level with #476's kernels and bit 2 slower (POKO).
 //   bit 0 (1): 2-CTA Fused 2-way FFW (Up+SwiGLU+Quant + Down, !up, incl. RF3 noResidual)
 //   bit 1 (2): 2-CTA Attention OutProj (Transition2)
 //   bit 2 (4): 2-CTA Hybrid QKVg (exact FP16-F32 Q+K + MXFP8 V+G)
 //   7 (1|2|4): full suite (SwiGLU2 FFW + OutProj + Hybrid QKVg)
 #pragma once
 #ifndef LF_MXFP8_DIFF2_SM12
-#define LF_MXFP8_DIFF2_SM12 0      // (off until FoldBench has scored the models with it; use 7 for full suite)
+#define LF_MXFP8_DIFF2_SM12 7      // (FoldBench, all six models: FASTER.md)
 #endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>

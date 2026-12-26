@@ -87,7 +87,7 @@ inline bool active() {
 #if (LF_MXFP8_DIFF2_SM12 & 4)
 // Hybrid QKVg projection (C -> 4*Wd): exact FP16-F32 Q+K via cublasGemmEx + 2-CTA MXFP8 V+G (strided ldy=4*Wd).
 inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, const std::string& wqName) {
-  if (!active() || rows < 64 || C <= 0 || (C & 127) != 0 || Wd <= 0 || (Wd & 15) != 0 ||
+  if (!active() || gemm16Sms() < 114 || rows < 64 || C <= 0 || (C & 127) != 0 || Wd <= 0 || (Wd & 15) != 0 ||
       !X || !qkvg || X == qkvg || (((uintptr_t)X | (uintptr_t)qkvg) & 15u) != 0)
     return false;
   const int nHalf = 2 * Wd, ldy = 4 * Wd;
@@ -142,7 +142,7 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
 inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
                         const std::string& w1Name, const std::string& w2Name) {
   const int upCols = 2 * I;
-  if (!active() || rows < 64 || C <= 0 || (C & 127) != 0 || I < 128 || (I & 127) != 0 ||
+  if (!active() || gemm16Sms() < 114 || rows < 64 || C <= 0 || (C & 127) != 0 || I < 128 || (I & 127) != 0 ||
       !tn || !proj || tn == proj || (((uintptr_t)tn | (uintptr_t)proj) & 15u) != 0 ||
       rows > (size_t)INT_MAX / (size_t)upCols ||
       lenW(w1Name) != (size_t)C * (size_t)upCols || lenW(w2Name) != (size_t)I * (size_t)C)
