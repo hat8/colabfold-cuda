@@ -86,7 +86,35 @@ inline int tri16Ld(int n, int np) {
   if (!t) return np;
   return n == m && !(LF_TRI16_LD == 2 ? n % 64 != 0 : t->pad) ? n : (n + 63) / 64 * 64;
 }
-inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0) {
+// ...and a large RTX 50 or RTX PRO card (sm_120, timed on an RTX PRO 6000 of 188 SMs), square planes from 200: cuBLAS's own pick for the batch
+// is a 32 x 32 tile up to 690 and a 64 x 64 one above, and the batch's offers hold better. 128 channels, A^T B and A B^T, ms a call, cuBLAS / this:
+// 200 0.032, 0.047 / 0.024, 0.024; 400 0.18, 0.29 / 0.09, 0.09; 608 0.56, 0.82 / 0.29, 0.28; 800 0.63, 0.57 / 0.56, 0.56; 1,008 1.33, 1.14 /
+// 0.93, 0.88; 1,408 at 256 channels 6.20, 5.92 / 4.77, 4.26. Every plane from 200 to 1,408 in 8s, the median of three rounds in both orders:
+// 31% less on average for A^T B and 39% for A B^T, 1% behind the best offer. `nt`: A B^T. --define=LF_TC_BIG12_TILES=0: off
+#ifndef LF_TC_BIG12_TILES
+#define LF_TC_BIG12_TILES 1
+#endif
+inline int bf16TileBig(bool nt, int m) {
+  if (LF_TC_BIG12_TILES && ccOf() == 120 && gemm16Sms() >= 150 && m >= 200 && m <= 1408) {
+    if (m < 696) return 15;
+    if (m > 1152 && m <= 1240) return 20;
+    return nt && m > 1344 ? 21 : 19;
+  }
+  // ...and a large sm_89 card (an L40S, 142 SMs), from 696, where cuBLAS's own pick turns to a 64 x 64 tile: a 128 x 64 one, a 128 x 128 where m is
+  // an odd multiple of 8. 128 channels, A^T B and A B^T, ms a call: 800 1.38, 1.36 / 1.06, 0.98; 1,008 2.61, 2.47 / 1.90, 1.75; 1,200 4.03, 4.22 /
+  // 3.23, 3.07; 1,408 6.72, 6.15 / 4.43, 4.60; 20 to 34% less at the multiples of 16 the planes have. QWEN3 found cuBLAS's pick behind on an
+  // RTX 4500 Ada (60 SMs), where this table is not timed. --define=LF_TC_BIG89_TILES=0: off
+#ifndef LF_TC_BIG89_TILES
+#define LF_TC_BIG89_TILES 1
+#endif
+  if (LF_TC_BIG89_TILES && ccOf() == 89 && gemm16Sms() >= 100 && m >= 696 && m <= 1408) return m % 16 ? 20 : 18;
+  return 0;
+}
+// A plane under 640 tokens there is a multiple of 16 as well (from 640 it is on every card): the odd multiples of 8 take 20 to 45% longer than the
+// next even one (584 0.37 ms, 592 0.29; 600 0.41, 608 0.29)
+inline bool triPlane16(int n) { return n >= 640 || (LF_TC_BIG12_TILES && n >= 200 && ccOf() == 120 && gemm16Sms() >= 150); }
+inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = false) {
+  if (m == n && n == k) if (const int t = bf16TileBig(nt, m)) return t;
   if (m == n && n == k && batch > 128) {
     if (const Tri16At* t = tri16At(m)) {
       const int tile = ld == (m + 63) / 64 * 64 ? t->padded : ld == m ? t->flat : 0;
@@ -100,7 +128,7 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
                       const __nv_bfloat16* A, int lda, long long sA, const __nv_bfloat16* B, int ldb, long long sB,
                       __nv_bfloat16* Cm, int ldc, long long sC, int batch) {
   const float zero = 0.f;
-  const int tile = bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch);
+  const int tile = bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch, ta == CUBLAS_OP_N);
   if (tile || (double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
@@ -466,7 +494,7 @@ inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a,
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
   const float zero = 0.f;
-  if (bf16Tile(np, np, np, np, C) && tri16At(np)) {
+  if (bf16TileBig(!outgoing, np) || (bf16Tile(np, np, np, np, C) && tri16At(np))) {
     if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C);
     else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C);
     return;

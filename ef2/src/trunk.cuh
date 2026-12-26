@@ -380,7 +380,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   // from 640 tokens a multiple of 16 for a bf16 contraction, as af3's (pairtrack.cuh): on the A100 the contraction is slower on an
   // odd multiple of 8. Below, the wider plane costs the fused kernels as much or more (A100, ESMFold2-Fast's trunk: 684 ms
   // against 630 at 200 tokens, 861 against 819 at 232, within 1% at most others)
-  int Lp = std::is_same_v<TA, __nv_bfloat16> && L >= 640 ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
+  int Lp = std::is_same_v<TA, __nv_bfloat16> && triPlane16(L) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
   // the Hopper path's planes padded to 16 tokens: cuBLAS's contraction is up to 5% faster on rows of a multiple of 32 bytes (a GH200 at
   // 1,410 MHz: 3,000 tokens 21.64 ms a call on 3,000-wide planes, 20.50 on 3,008; 2,500: 12.43 on 2,504, 12.19 on 2,512)
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {

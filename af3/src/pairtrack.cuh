@@ -1255,7 +1255,7 @@ inline bool blockedFused(int n, int C) {
 // Size of the fixed operand `b` kept live across blocks in triangleBlocked* (used as LEVER_FLOOR).
 inline size_t blockedTriBFloor(int n, int C, bool fast) {
   const bool fp8 = fast && blockedFused(n, C) && fp8Tensor();
-  const int np = (fp8 || n >= 640) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
+  const int np = (fp8 || triPlane16(n)) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
   return (size_t)np * np * C * (fp8 ? 1 : fast ? 2 : 4);
 }
 // ...and FP8 where the card has FP8 tensor instructions (fp8Tensor): b and each block's a e4m3, both directions in the
@@ -1761,7 +1761,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   // the GEMM, and 32 padded the fused kernels' rows too (68 tokens: 96^2 against 72^2): trunk
   // 76.6 -> 72.3 ms at 68 tokens, 442 -> 438 at 261, 1617 -> 1606 at 522, flat at 150 and 1044
   // (from 640 tokens a multiple of 16: cuBLAS's batched bf16 kernel is 6-16% slower on an odd multiple of 8 - A100 ed4b3a8 / H100A a2144cb)
-  int np = n >= 640 ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
+  int np = triPlane16(n) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
   size_t cs = (size_t)np * np;
   // on a card short of room, in blocks of the output (triangleBlocked): no whole a, product or
   // LayerNorm'd plane - whichever kernels the device would otherwise run

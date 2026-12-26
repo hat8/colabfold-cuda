@@ -2270,7 +2270,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   // a stage with the bias in its epilogue - where the narrow output kernel holds the whole weight at one block an SM.
   if (FAST && C == 128 && af2Wide128() && L >= AF2_WIDE_L && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
     // (16 from 640 tokens: the bf16 contraction 12-23% faster on the A100 than at an odd multiple of 8 - af3's pairtrack.cuh)
-    int Lp = L >= 640 ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
+    int Lp = triPlane16(L) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     const half* wt = w.wt;
     // a Hopper card (NEON's port): af3's tin90.cuh and tout90.cuh with this model's biases, both directions in the outgoing layout, the
@@ -2395,7 +2395,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   if (FAST && C == 128 && triFusedFits<__nv_bfloat16>()) {
     // af3's fused kernels (fast.cuh, triFusedWeights): LN, the gated projections and the gating
     // linear in one kernel, AF2's contraction, then the centre norm, the output projection and the gate
-    int Lp = L >= 640 ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
+    int Lp = triPlane16(L) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
