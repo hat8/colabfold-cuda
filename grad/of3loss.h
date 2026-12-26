@@ -274,8 +274,11 @@ template <class R> inline double crossEntropy(const R* lg, int K, int bin, doubl
 }
 // the nearest of K bin centres lo + (k + 1/2) (hi - lo) / K (binned_one_hot)
 inline int nearestBin(double v, double lo, double hi, int K) {
+  if (K <= 1) return 0;
+  if (v >= hi) return K - 1;
+  if (v <= lo) return 0;
   const double w = (hi - lo) / K;
-  int best = 0; double bd = 1e300;
+  int best = 0; double bd = std::numeric_limits<double>::infinity();
   for (int k = 0; k < K; ++k) { const double d = std::fabs(v - (lo + w / 2 + k * w)); if (d < bd) { bd = d; best = k; } }
   return best;
 }
@@ -356,18 +359,23 @@ template <class R> inline double pdeLoss(const Layout& L, const std::vector<doub
 inline void frames(const Layout& L, const std::vector<double>& x, const std::vector<double>& am,
                    std::vector<std::array<int, 3>>& f, std::vector<char>& valid, double angle = 25) {
   f.assign(L.n, {-1, -1, -1}); valid.assign(L.n, 0);
+  auto finiteXYZ = [&](int a) {
+    return a >= 0 && (size_t)a * 3 + 2 < x.size() &&
+           std::isfinite(x[(size_t)a * 3]) && std::isfinite(x[(size_t)a * 3 + 1]) && std::isfinite(x[(size_t)a * 3 + 2]);
+  };
   const double cmax = std::cos(angle * M_PI / 180), cmin = std::cos((180 - angle) * M_PI / 180);
   for (int t = 0; t < L.n; ++t) {
     std::array<int, 3> fr = L.frame[t];
     if (L.atomized[t]) {
       // the start atom's two nearest other same-chain atoms
       const int s = L.start[t];
-      if (s < 0 || !(am[s] > 0)) continue;
+      if (s < 0 || !(am[s] > 0) || !finiteXYZ(s)) continue;
       std::vector<std::pair<double, int>> d;
       for (size_t i = 0; i < L.atoms(); ++i) {
-        if ((int)i == s || !L.exists[i] || !(am[i] > 0) || L.asym[i / L.dense] != L.asym[t]) continue;
+        if ((int)i == s || !L.exists[i] || !(am[i] > 0) || L.asym[i / L.dense] != L.asym[t] || !finiteXYZ((int)i)) continue;
         double s2 = 0; for (int p = 0; p < 3; ++p) { double e = x[s * 3 + p] - x[i * 3 + p]; s2 += EPS + e * e; }
-        d.push_back({std::sqrt(s2), (int)i});
+        const double distVal = std::sqrt(s2);
+        if (std::isfinite(distVal)) d.push_back({distVal, (int)i});
       }
       if (d.size() < 2) continue;
       std::partial_sort(d.begin(), d.begin() + 2, d.end());
@@ -375,6 +383,7 @@ inline void frames(const Layout& L, const std::vector<double>& x, const std::vec
     }
     if (fr[0] < 0 || fr[1] < 0 || fr[2] < 0) continue;
     if (!(am[fr[0]] > 0 && am[fr[1]] > 0 && am[fr[2]] > 0)) continue;
+    if (!finiteXYZ(fr[0]) || !finiteXYZ(fr[1]) || !finiteXYZ(fr[2])) continue;
     if (L.atomized[t]) {
       double u[3], v[3], uv = 0, uu = EPS, vv = EPS;
       for (int p = 0; p < 3; ++p) { u[p] = x[fr[0] * 3 + p] - x[fr[1] * 3 + p]; v[p] = x[fr[2] * 3 + p] - x[fr[1] * 3 + p]; }
