@@ -24,6 +24,7 @@ struct Fields {
 
 // one row's values, ", "-separated (no brackets)
 inline void appendRow(std::string& json, const float* row, int n) {
+  if (n <= 0) return;
   static const Fields fields;
   char buf[8192];
   char* out = buf;
@@ -44,7 +45,7 @@ inline void appendRow(std::string& json, const float* row, int n) {
       *out++ = ','; *out++ = ' ';
     }
   }
-  json.append(buf, out - 2);
+  if (out - buf >= 2) json.append(buf, out - 2);
 }
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3")))
@@ -72,7 +73,7 @@ inline void appendRows(std::string& json, const float* values, int n, int i0, in
         *out++ = ','; *out++ = ' ';
       }
     }
-    json.append(buf, out - 2);
+    if (out - buf >= 2) json.append(buf, out - 2);
     json += ']';
   }
 }
@@ -87,6 +88,7 @@ inline void append(std::string& json, const std::vector<float>& values, int n) {
 // (how many threads a host loop over `work` items is cut across: one a `grain`, at most 8 and half the machine's.
 // AF3_HOST_PAR=0: one)
 inline int hostThreads(size_t work, size_t grain) {
+  if (grain == 0) return 1;
   static const bool on = true;
   static const size_t cap = (size_t)std::max(1, std::min(8, (int)std::thread::hardware_concurrency() / 2));
   return on ? (int)std::max<size_t>(1, std::min(cap, work / grain)) : 1;
@@ -102,6 +104,7 @@ inline void forRanges(int n, int parts, Fn&& fn) {
   for (auto& t : th) t.join();
 }
 inline std::vector<std::string> renderParts(const float* values, int n, int parts) {
+  if (n <= 0) return {"[]"};
   parts = std::max(1, std::min(parts, std::max(n, 1)));
   std::vector<std::string> piece(parts);
   auto rows = [&](int k) {
