@@ -861,7 +861,7 @@ __global__ void __launch_bounds__(256, 2) pairTransition8hK(float* __restrict__ 
   load(0);
   uint32_t xa[4][4];
   if (warpLive) {
-#if LN8_DEVICE
+#if LN8_DEVICE && __CUDA_ARCH__ != 890
     // (ln8.cuh's eight rows at once, for this LayerNorm's own tree: a lane takes channels 4 t .. + 3 of every 16, so the first
     // three of its five levels across the row are in the lane - 2 shuffles a statistic for eight rows where a row took 5)
     float4 sc[8], of[8];
