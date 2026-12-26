@@ -2620,6 +2620,7 @@ inline void zeroTriangleBiasPadding(half* bias, int H, int L, int stride) {
 #if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
 #include "tc5af2gridhost.cuh"
 #endif
+#include "af2grid12host.cuh"
 template <int C = 128>
 inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, const std::string& A, int blk,
                                   bool starting, bool pairOnes, float* dst) {
@@ -2651,6 +2652,15 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // 2.5x its time, flash8 no faster than the f16 kernel's five key tiles - and is level at 261, 729 -> 662 at 522)
   const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= 256;
   const size_t f8Row = f8 ? (size_t)3 * Wp : 0;            // (k8, v8 and the transposed v: bytes an element)
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+  const bool useAf2Grid12 = !fusedRowGin && !fusedColGin && !FLASH_QHI &&
+                            af2grid12::canUse(f8, PAIR16, C, Wp, w.Dp, mask != nullptr, dst == pair, H);
+  const bool useGo12F16 = !fusedRowGin && !fusedColGin && !FLASH_QHI && !useAf2Grid12 && !f8 && !f8m::on() &&
+                          go12::on() && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wp == 128 && w.Dp == 32 &&
+                          !mask && dst == pair && fitsSmem(go12::gridOutGSmem());
+#else
+  constexpr bool useAf2Grid12 = false, useGo12F16 = false;
+#endif
   // every row in one pass whenever the card has the room for its q/k/v/gate and output (what they already
   // hold counted, so each pass decides alike) - not below a fixed 32nd of the card: at 1,566 residues
   // 17.43 -> 16.43 s, at 2,088 35.80 -> 34.19 s (peak 7.9 -> 10.7 and 12.0 -> 17.1 GB on 40 GB); the
@@ -2666,13 +2676,13 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
                : fusedColGin ? gout90::FUSE_GIN.out
                : scratch<half>("fatt.qkvg", (pairs + 128) * 4 * Wp);
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
-    // (sm_12x: V written straight into flash8's transposed form from L >= 512; below 512, fp8VtK is L2-resident and -2.8% to -8.2% faster, same bytes)
+    // (sm_12x: V written straight into flash8's transposed form from L >= 512, or L >= 256 with coalesced af2grid12)
 #if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
     const bool tc5Vt8 = C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && H <= 16 && L >= 384 &&
                         !fusedRowGin && !fusedColGin && tc5af2grid::ready();
-    uint8_t* vt8 = ((f8 && ccMajor() == 12 && L >= 512) || tc5Vt8) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+    uint8_t* vt8 = ((f8 && ccMajor() == 12 && (L >= 512 || useAf2Grid12)) || tc5Vt8) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
 #else
-    uint8_t* vt8 = f8 && ccMajor() == 12 && L >= 512 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+    uint8_t* vt8 = f8 && ccMajor() == 12 && (L >= 512 || useAf2Grid12) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
 #endif
     // (a Hopper card: the gate made by the output kernel from the pair, q, k and v alone projected and the attention af3's own four-query
     // kernels - flash90.cuh's GATE_OUT, as pairtrack.cuh asks for it)
@@ -2681,6 +2691,18 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wp == 128 && H == 4 && !mask && dst == pair && L >= h90Min() &&
                           L >= 64;
     if (fl90::GATE_OUT.want) fl90::GATE_OUT.qs = scale * LOG2E;
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+    go12::GATE_OUT12 = go12::GateOut12{};
+    af2grid12::STATE = af2grid12::GateState{};
+    if (useAf2Grid12 || useGo12F16) {
+      go12::GATE_OUT12.want  = true;
+      go12::GATE_OUT12.Wq    = w.qkvg;
+      go12::GATE_OUT12.gamma = lnS;
+      go12::GATE_OUT12.beta  = lnO;
+      go12::GATE_OUT12.qb    = w.qkvgBias ? w.qkvgBias + 3 * Wp : nullptr;
+    }
+#endif
+    bool usedQ8 = false;
     if (fusedRowGin) {
       if (!fl90::GATE_OUT.want) { fprintf(stderr, "af2 triangle attention: toutGin90 handoff mismatch\n"); lfExit(1); }
       fl90::GATE_OUT.in = true;
@@ -2711,11 +2733,16 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     } else if (tc5af2grid::tryOnePass<C>(A + "#" + std::to_string(blk), f8, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg,
                                          L, pairs, tr, Wb, bias, H, Wp, stride, kv8, vt8)) {
 #endif
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+    } else if (useAf2Grid12 &&
+               af2grid12::runIn(A + "#" + std::to_string(blk), f8, usedQ8, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg,
+                                L, 0, L, tr, Wb, bias, H, stride, tr, kv8, vt8, f8 ? scale * LOG2E : 0.f)) {
+#endif
     } else if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
-        gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
+        gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12 && !useGo12F16, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
-    if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr);
+    if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
 #if LF_TC5_AF2_ATTN && defined(LF_FLASH90_LINKED)
     else if (!mask && !FLASH_QHI && w.Dp == 32 && !fl90::GATE_OUT.in &&
              tc5af2attn::tryRow<half>(qkvg, bias, stride, o, L, H, (size_t)L, scale, 0, 0, 0, 0, 1.f)) {}
@@ -2735,10 +2762,22 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // (an f32 pair on sm_12x too: there cuBLASLt runs that GEMM's bias-and-accumulate epilogue as a second kernel over the
     // pair - on Colab's RTX PRO 6000 54 calls of cublasLt's globalKernel a 2,500-residue pass, and timing its other
     // candidates found none without it)
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+    if (af2grid12::runOut(o, w.out, ob, dst, L, 0, pairs, tr)) {}
+    else
+#endif
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst, false, pairs, Wp, C, ob, false, 1.f);
     else gridOutRaw<C>(o, w.out, ob, dst, L, 0, pairs, tr, true, true);
     if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "af2 triangle attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
     fl90::GATE_OUT = fl90::GateOut{};
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+    if (go12::GATE_OUT12.in && (!go12::GATE_OUT12.att || !go12::GATE_OUT12.out)) {
+      fprintf(stderr, "af2 triangle attention: go12 wrote no gate and %s\n", go12::GATE_OUT12.att ? "gridOut did not make it" : "the attention read one");
+      lfExit(1);
+    }
+    go12::GATE_OUT12 = go12::GateOut12{};
+    af2grid12::STATE = af2grid12::GateState{};
+#endif
     return;
   }
   {   // the bias, all of it before any row is attended (and before any is written): LN + the 16-column
@@ -2753,36 +2792,68 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   half* qkvg = scratch<half>("fatt.qkvg", (R * L + 128) * 4 * Wp);
   half* o = scratch<half>("fatt.o", R * L * Wp);
   uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", R * L * 2 * Wp) : nullptr;
+  uint8_t* vt8Base = nullptr;
 #if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
-  uint8_t* vt8Base = (C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && L >= 384 && tc5af2grid::ready())
-                         ? scratch<uint8_t>("attn.vt8", R * (size_t)Wp * ((L + 63) / 64 * 64))
-                         : nullptr;
+  if (C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && L >= 384 && tc5af2grid::ready())
+    vt8Base = scratch<uint8_t>("attn.vt8", R * (size_t)Wp * ((L + 63) / 64 * 64));
+#endif
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+  if (!vt8Base && f8 && useAf2Grid12)
+    vt8Base = scratch<uint8_t>("attn.vt8", R * (size_t)Wp * ((L + 63) / 64 * 64));
 #endif
   for (size_t b0 = 0; b0 < (size_t)L; b0 += R) {
     size_t bc = std::min(R, (size_t)L - b0), rows = bc * L;
-#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
     uint8_t* vt8 = nullptr;
-    bool tc5Ran = false;
+    bool usedQ8 = false;
+    bool handledIn = false;
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+    go12::GATE_OUT12 = go12::GateOut12{};
+    af2grid12::STATE = af2grid12::GateState{};
+    if (useAf2Grid12 || useGo12F16) {
+      go12::GATE_OUT12.want  = true;
+      go12::GATE_OUT12.Wq    = w.qkvg;
+      go12::GATE_OUT12.gamma = lnS;
+      go12::GATE_OUT12.beta  = lnO;
+      go12::GATE_OUT12.qb    = w.qkvgBias ? w.qkvgBias + 3 * Wp : nullptr;
+    }
+#endif
+#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
     if (C == 128 && PAIR16 && !LF_PAIR_FP16 && Wp == 128 && L >= 384 && tc5af2grid::ready()) {
       const std::string key = A + "#" + std::to_string(blk);
       if (f8 && vt8Base) {
-        tc5Ran = tc5af2grid::gridInTc2Vt8Run(key, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, vt8Base, 0, rows);
-        if (tc5Ran) vt8 = vt8Base;
+        handledIn = tc5af2grid::gridInTc2Vt8Run(key, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, vt8Base, 0, rows);
+        if (handledIn) vt8 = vt8Base;
       } else if (!f8) {
-        tc5Ran = tc5af2grid::gridInTc2F16Run(key, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, 0, rows);
+        handledIn = tc5af2grid::gridInTc2F16Run(key, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, 0, rows);
       }
     }
-    if (!tc5Ran && !f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp))
-      gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12);
-    if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr, -1, vt8 != nullptr);
-#else
-    if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp))
-      gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12);
-    if (f8) flash8Run(qkvg, kv8, kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr);
 #endif
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+    if (!handledIn && useAf2Grid12 &&
+        af2grid12::runIn(A + "#" + std::to_string(blk), f8, usedQ8, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg,
+                         L, (int)b0, (int)bc, tr, nullptr, nullptr, 0, 0, false, kv8, vt8Base, f8 ? scale * LOG2E : 0.f)) {
+      handledIn = true;
+      vt8 = f8 ? vt8Base : nullptr;
+    }
+#endif
+    if (!handledIn && !f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp))
+      gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12 && !useGo12F16);
+    if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+    if (af2grid12::runOut(o, w.out, ob, dst, L, b0 * L, rows, tr)) {}
+    else
+#endif
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);
     else gridOutRaw<C>(o, w.out, ob, dst, L, b0 * L, rows, tr, true, true);
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+    if (go12::GATE_OUT12.in && (!go12::GATE_OUT12.att || !go12::GATE_OUT12.out)) {
+      fprintf(stderr, "af2 triangle attention: chunk go12 wrote no gate and %s\n", go12::GATE_OUT12.att ? "gridOut did not make it" : "the attention read one");
+      lfExit(1);
+    }
+    go12::GATE_OUT12 = go12::GateOut12{};
+    af2grid12::STATE = af2grid12::GateState{};
+#endif
   }
 }
 inline void triangleAttention(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
