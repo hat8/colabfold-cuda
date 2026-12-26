@@ -6526,6 +6526,16 @@ DG90_IMPL void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, 
 DG90_IMPL void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K) {
   quantRowE4K<<<(unsigned)((M + 4) / 4), 128, 0, STREAM>>>(x, x8, xSc, M, K);
 }
+#if !defined(LF_DENOISEGEMM90_TU)
+// (the training programs, and ESMFold2, include this header without linking denoisegemm90_tu.cu, where zy8out90.cuh's one-wave
+// kernels are: there the forms above serve every size)
+inline bool zy8Takes(int, int, int, const half*) { return false; }
+inline bool zy8QkvTakes(int, int, int, const half*) { return false; }
+inline bool qkv16Takes(int, int, int, const half*) { return false; }
+inline void runZy8(const uint8_t*, const uint8_t*, half*, int, int, float) {}
+inline void runZy8Qkv(const uint8_t*, const uint8_t*, const float*, const float*, half*, int) {}
+inline void runQkv16(const half*, const half*, half*, int) {}
+#endif
 #else
 // Separate translation unit declarations (af3/src/denoisegemm90_tu.cu).
 inline int stageMask() {
