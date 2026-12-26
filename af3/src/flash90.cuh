@@ -1419,7 +1419,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const bool biasT = BIAS_T;
   const float vShift = V_SHIFT;
   const bool qPacked = Q_PACKED;
-  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f; Q_PACKED = false;
+  const bool qBytes = Q_BYTES;
+  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f; Q_PACKED = false; Q_BYTES = false;
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -1484,6 +1485,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       bool on; bool ok = false; int n;
       ~QPreGuard() { if (on && !ok) { fprintf(stderr, "flash90: prescaled f16 Q reached unhandled consumer (n=%d)\n", n); lfExit(1); } }
     } qpg{qPreIn, false, n};
+    struct QBytesGuard {
+      bool on; bool ok = false; int n;
+      ~QBytesGuard() { if (on && !ok) { fprintf(stderr, "flash90: e4m3 16b Q reached unhandled consumer (n=%d)\n", n); lfExit(1); } }
+    } qbg{qBytes, false, n};
     auto armQPre = [&]() {
       if (qPreIn) {
         if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) {
@@ -1672,7 +1677,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 armQPre();
                 if (kv16Buf && kv16L == n && rows == (size_t)n && (at & 3) == 0 && kv16PackWillConsume(n, heads, D)) {
                   const size_t rg4Slice = (r + 3) >> 2;
-                  if (qPacked) {
+                  if (qBytes) {
+                    if (!p.qPre) { fprintf(stderr, "flash90: Q_BYTES requires prescaled Q (n=%d)\n", n); lfExit(1); }
+                    const auto qL2Pk16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : 0);
+                    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 32u,
+                                    { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 32, (uint64_t)n * 32u },
+                                    { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2Pk16);
+                    p.qHp = n;
+                    p.qBytes = true;
+                    qbg.ok = true;
+                  } else if (qPacked) {
                     const auto qL2Pk16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : 0);
                     p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * (size_t)n * 32u,
                                     { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 64, (uint64_t)n * 64u },
@@ -2442,6 +2456,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
 // Gated f16 Q, K, V and G at more than four heads (Mol-1, OpenDDE), V at GATE_OUT.vScale: the 4 x 4 kernel, bf16 out through the gates.
 inline void runGated16(const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops) {
+  const bool qBytes = Q_BYTES; Q_BYTES = false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (stride % 8 || rows > (size_t)1 << 20) { fprintf(stderr, "flash90: gated 4 x 4: bias stride %d, %zu rows\n", stride, rows); lfExit(1); }
   GATE_OUT.att = true;
@@ -2454,8 +2469,15 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4, const_cast<half*>(qkvg), shape, pitch, box, step,
       CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, l2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 gated K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
-  p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)4 * W, (uint64_t)n, rows }, { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 },
-                  { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2);
+  if (qBytes) {
+    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg), { (uint64_t)8 * W, (uint64_t)n, rows },
+                    { (uint64_t)8 * W, (uint64_t)n * 8 * W }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+    p.qPre = true;
+    p.qBytes = true;
+  } else {
+    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)4 * W, (uint64_t)n, rows }, { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 },
+                    { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2);
+  }
   p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads }, { (uint64_t)stride * 2, (uint64_t)n * stride * 2 },
                  { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(n > 1024 ? 0 : 3));
   p.out = out; p.outRowStride = ors; p.outPosStride = ops;
