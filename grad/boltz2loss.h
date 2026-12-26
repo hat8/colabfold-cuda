@@ -293,14 +293,26 @@ inline void frames(const Layout& B, const std::vector<double>& x, const std::vec
                    std::vector<std::array<int, 3>>& f, std::vector<char>& collinearOk) {
   const int n = B.n;
   f = B.frame;
+  auto finiteXYZ = [&](int a) {
+    return std::isfinite(x[(size_t)a * 3]) && std::isfinite(x[(size_t)a * 3 + 1]) && std::isfinite(x[(size_t)a * 3 + 2]);
+  };
   for (const auto& atoms : B.chains) {
     const size_t k = atoms.size();
     for (size_t r = 0; r < k; ++r) {
-      if (!(gm[atoms[r]] > 0)) { f[atoms[r] / B.dense] = {atoms[r], atoms[r], atoms[r]}; continue; }
+      if (!(gm[atoms[r]] > 0) || !finiteXYZ(atoms[r])) {
+        f[atoms[r] / B.dense] = {atoms[r], atoms[r], atoms[r]};
+        continue;
+      }
       std::vector<std::pair<double, int>> d(k);
       for (size_t s = 0; s < k; ++s) {
-        const bool both = gm[atoms[r]] > 0 && gm[atoms[s]] > 0;
-        d[s] = {both ? dist(x, atoms[r], atoms[s]) : INFINITY, (int)s};
+        double ds = INFINITY;
+        if (s == r) {
+          ds = 0.0;
+        } else if (gm[atoms[s]] > 0 && finiteXYZ(atoms[s])) {
+          const double v = dist(x, atoms[r], atoms[s]);
+          if (std::isfinite(v)) ds = v;
+        }
+        d[s] = {ds, (int)s};
       }
       std::stable_sort(d.begin(), d.end(), [](auto& a, auto& b) { return a.first < b.first; });
       f[atoms[r] / B.dense] = {atoms[d[1].second], atoms[d[0].second], atoms[d[2].second]};
