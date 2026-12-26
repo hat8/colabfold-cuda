@@ -3815,7 +3815,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // rows would pay for the resident weight over few tiles (KITE).
 #if LF_GOUTW90 && defined(LF_AF3_MAIN_TU)
           static const int gsms = [] { int d, s; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
-          if (!trOutChunk && C == 256 && Wd == 256 && heads == 8 && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
+          // The width condition is structural, not a model name. Wd == heads * D, so Wd == C with
+          // D == 32 already forces heads == C / 32 - at C == 256 that IS heads == 8, which is why
+          // the explicit head count below was redundant. Checked, not asserted: Protenix-2 at
+          // n=1000 (--fp8 --approx, H100 SXM) folds to md5 d1066f8613a4 both before and after.
+          // Same substitution as #311, one level up. Spelling it this way means adding a width is
+          // a change to the width list and nothing else.
+          //
+          // NOTE for whoever adds one: tu_launchGoutwE8 already carries GOUTW_CASE(320, 320, 2, 1,
+          // true) and GOUTW_CASE(384, 384, 2, 1, true), but this gate admits only 256, so those two
+          // entries cannot be reached by any model today - Mol-1 arrives here at C = Wd = 320 and
+          // 448, OpenDDE at 384. That is a live dispatch entry with no caller, not a missing one.
+          // Measured before saying so: with 320 admitted, Mol-1 at n=1000 moves 1,600 of its 3,160
+          // nvjet_qqtst_160x128 calls into goutw90K<320> for 1140.43 ms against cuBLAS's 1131.05 ms
+          // on the same calls, +0.83%, and the whole fold is level (warm ABBA, +0.155%, inside
+          // Mol-1's 0.172% null floor). So 320 is not wired on here: it does not yet earn it.
+          if (!trOutChunk && Wd == C && C == 256 && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
             gp.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, into(pair), { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
