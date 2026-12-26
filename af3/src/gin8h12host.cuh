@@ -121,7 +121,8 @@ inline bool run(const float* pair, const std::string& pre, const std::string& wq
   if (!m) return false;
   fl90::PV_HACC_USED = true;
   launch(PAIR16, pair, lnScale, lnOffset, m->w8, Wq, m->inv, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo,
-         wHi - wlo, noGate, ovf, STREAM);
+         wHi - wlo, noGate, ovf, GRID_Q8.qs, STREAM);
+  if (GRID_Q8.qs != 0.f) GRID_Q8.done = true;
 #if defined(LF_GATE_OUT_SM12) && LF_GATE_OUT_SM12
   if (noGate) go12::GATE_OUT12.in = true;
 #endif

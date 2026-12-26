@@ -26,6 +26,6 @@ void quantize(const half* Wq, uint8_t* W8, const int kq[3], cudaStream_t stream)
 void launch(bool pairBf16, const float* pair, const float* lnScale, const float* lnOffset, const uint8_t* W8, const half* Wq,
             const float inv[3], half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads,
             int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t wRows, bool noGate, unsigned* pvOvf,
-            cudaStream_t stream);
+            float q8s, cudaStream_t stream);      // q8s: q in e4m3 times q8s (fusedtriangle.cuh's GRID_Q8), 0: f16
 }  // namespace gin8h12
 #endif

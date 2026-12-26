@@ -2204,7 +2204,7 @@ template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
 }
 // FP8 (e4m3) grid attention where the card has FP8 tensor instructions (fp8Tensor): the unmasked, dense 32-wide form
 // flashGrid2R takes, its Q K^T and P V in m16n8k32 e4m3 MMAs (half the f16 form's MMAs). Q is rounded to e4m3 as it is
-// loaded (scale, log2(e) and a query bias folded in first; on small sm_120 cards by gridInK: GridQ8), K and V by the projection (gridInK's kv8) into K8 and V8
+// loaded (scale, log2(e) and a query bias folded in first; on sm_89 and small sm_120 cards by the projection: GridQ8), K and V by the projection (gridInK's kv8) into K8 and V8
 // [row][pos][W], V then by fp8VtK into Vt8 [row][W][NK] - transposed, since there is no 8-bit ldmatrix.trans, each 32-key
 // group permuted (logical position p, r = p mod 16, t = r / 4, b = r mod 4, holds physical key 16 * (p / 16) + (b < 2 ?
 // 2t + b : 6 + 2t + b)) so a thread's P accumulators are already an m16n8k32 A fragment, the keys padded to 64 with zeros. P = 2^(s - m + 8), in
@@ -2767,7 +2767,7 @@ template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2>
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* __restrict__ qkvg,
     const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride,
     half* __restrict__ out, int n, int NK, int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw,
-    unsigned* __restrict__ pvOvf) {
+    unsigned* __restrict__ pvOvf, bool q8 = false) {   // q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   constexpr int D = 32, BK = 64, T = WARPS * RR * 32, BQ = WARPS * MT * 16, NT = 8, C8 = 8, C16 = 4;
   constexpr int SB = BQ * BK * 2 + 2 * RR * BK * 32;
@@ -2867,6 +2867,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     const float qs = scale * LOG2E;
     auto q4 = [&](int qi, int e) -> uint32_t {
       if (qi >= n) return 0u;
+#if LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 1200
+      if (q8) return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (row * n + qi) * (size_t)(4 * W)) + h * 32 + e);
+#endif
       const half* p = qkvg + ((row * n + qi) * (size_t)(4 * W)) + h * 32 + e;
       float2 a = __half22float2(*reinterpret_cast<const half2*>(p));
       float2 c = __half22float2(*reinterpret_cast<const half2*>(p + 2));
@@ -3073,7 +3076,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
 }
 inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
-                                int spec, bool tc);
+                                int spec, bool tc, bool q8 = false);
 #endif
 #include "flash_tc5.cuh"
 #ifndef LF_TC5_FP16
@@ -3173,10 +3176,10 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     fp8VtK<<<dim3(NK / 64, (unsigned)rows), 256, 65 * W, STREAM>>>(V8, vt, n, NK, W);
     Vt8 = vt;
   }
-  if (q8 && (qBias || lfmath::allowApprox() || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: e4m3 queries with a query bias, under --approx or on tcgen05\n"); lfExit(1); }
+  if (q8 && (qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: e4m3 queries with a query bias or on tcgen05\n"); lfExit(1); }
   if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
-  if (flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc)) return;
+  if (flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc, q8)) return;
 #endif
   const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
@@ -3241,7 +3244,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
 inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
-                                int spec, bool tc) {
+                                int spec, bool tc, bool q8) {
   if (!tc || spec >= 0 || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Attn() ||
       (!(LF_HACC_SM89 && ccOf() == 89) && ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || (stride % 8) != 0 || !bias ||
       (((uintptr_t)bias | (uintptr_t)qkvg | (uintptr_t)out | (uintptr_t)K8 | (uintptr_t)Vt8) & 15))
@@ -3278,13 +3281,13 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
 #if LF_GATE_OUT_SM12
   if (go12::GATE_OUT12.in) {            // (go12: no gate quarter was written - the same kernel, ungated)
     flash8hSm12K<W12, MT12, RR12, 2, true><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
-        qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12);
+        qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12, q8);
     go12::GATE_OUT12.att = true;
     return true;
   }
 #endif
   flash8hSm12K<W12, MT12, RR12><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
-      qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12);
+      qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12, q8);
   return true;
 }
 #endif

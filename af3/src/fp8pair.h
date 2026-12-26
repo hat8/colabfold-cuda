@@ -19,6 +19,15 @@ constexpr size_t triIn8Smem() {
   const size_t main = 2 * stage + (ab > t2s ? ab : t2s);
   return rows > main ? rows : main;
 }
+// sm_120: the triangle's output kernel makes the gate itself (triout8g.cuh), which triIn8K then neither computes nor writes. Off: -DLF_TRIOUT_G8=0
+#ifndef LF_TRIOUT_G8
+#define LF_TRIOUT_G8 1
+#endif
+constexpr size_t triOutG8Smem() { return (size_t)32768 + 16384 + 1024 + 8 * 6144; }
+bool triOutG8Compiled();      // (the kernel for this card is in the binary; its shared memory is set)
+// pair += (LN_c(prod) Wout) sigmoid(LN(pair) Wg): Wo Wout's 32-column tiles, Wg8 the gating linear's part of triIn8K's e4m3 tiles, tr: triIn8K read the pair transposed
+void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wo, const float* lnScale, const float* lnOffset,
+                    const __nv_fp8_e4m3* Wg8, float alpha, float* pair, int n, int np, bool tr, int sms, cudaStream_t stream);
 // sm_120: the triangle's e4m3 contraction on triProd8K (fp8kern.cuh) where triProd8Takes says. Off: -DLF_TRI8_PROD12=0
 #ifndef LF_TRI8_PROD12
 #define LF_TRI8_PROD12 1

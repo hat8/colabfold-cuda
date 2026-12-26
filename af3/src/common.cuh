@@ -2367,10 +2367,14 @@ inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();
   return on;
 }
-// The pair attention's queries e4m3 out of the projection (fusedtriangle.cuh's GridQ8): compiled for sm_120 alone, so asked of a
-// build that holds sm_120's code. --define=LF_GRID_Q8=0: f16 queries
+// The pair attention's queries e4m3 out of the projection (fusedtriangle.cuh's GridQ8): compiled for sm_120 and sm_89 alone, so
+// asked of the code this card runs. --define=LF_GRID_Q8=0: f16 queries
 #ifndef LF_GRID_Q8
 #define LF_GRID_Q8 1
+#endif
+// ...under --approx too (gridIn8hSm12K, flash8hSm12K). -DLF_GRID_Q8H=0: f16 there
+#ifndef LF_GRID_Q8H
+#define LF_GRID_Q8H 1
 #endif
 #ifndef LF_GRID_Q8_SM89
 #define LF_GRID_Q8_SM89 1
@@ -2380,6 +2384,11 @@ inline bool bf16Kernels() {
 #else
 #define LF_GRID_Q8_DEVICE 0
 #endif
+// (an sm_120 card may be running sm_89's code, whose flash8hSm12K has no e4m3 queries)
+inline bool gridQ8hBuilt() {
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && LF_GRID_Q8H && a.ptxVersion == 120; }();
+  return on;
+}
 inline bool gridQ8Built() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && (a.ptxVersion == 120 || (LF_GRID_Q8_SM89 && a.ptxVersion == 89)); }();
   return on;

@@ -3,6 +3,9 @@
 // The host side (fp8host.cuh, in af3.cu's unit) prepares the weights and calls the launchers below.
 #include "fp8kern.cuh"
 #include "fp8pair.h"
+#if LF_TRIOUT_G8
+#include "triout8g.cuh"
+#endif
 namespace f8a {
 using namespace f8k;
 template <class K> static void smemOnce(K kernel, bool& done, size_t bytes) {
@@ -37,6 +40,23 @@ void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const flo
   struct BF { using type = P16; }; struct FL { using type = float; }; struct TH { using type = half; }; struct T8 { using type = F8; };
   if (pairBf16) { if (t2e4m3) go(BF{}, T8{}); else go(BF{}, TH{}); }
   else { if (t2e4m3) go(FL{}, T8{}); else go(FL{}, TH{}); }
+}
+bool triOutG8Compiled() {
+#if LF_TRIOUT_G8
+  cudaFuncAttributes a{};
+  return cudaFuncGetAttributes(&a, triOutG8K) == cudaSuccess && a.ptxVersion == 120 &&
+         cudaFuncSetAttribute(triOutG8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)triOutG8Smem()) == cudaSuccess;
+#else
+  return false;
+#endif
+}
+void launchTriOutG8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wo, const float* lnScale, const float* lnOffset,
+                    const __nv_fp8_e4m3* Wg8, float alpha, float* pair, int n, int np, bool tr, int sms, cudaStream_t stream) {
+#if LF_TRIOUT_G8
+  const unsigned tiles = ((unsigned)n + 15) / 16 * (unsigned)n, blocks = (tiles + TOG_WARPS - 1) / TOG_WARPS;
+  triOutG8K<<<blocks < (unsigned)sms ? blocks : (unsigned)sms, 32 * TOG_WARPS, triOutG8Smem(), stream>>>(prod, cnScale, cnOffset, Wo, lnScale, lnOffset, Wg8, alpha,
+                                                                                                        reinterpret_cast<__nv_bfloat16*>(pair), n, np, tr);
+#endif
 }
 void launchTriProd8(const __nv_fp8_e4m3* a, const __nv_fp8_e4m3* b, __nv_bfloat16* p, int np, int ld, size_t csA, int ldC, size_t csC,
                     int C, float alpha, cudaStream_t stream) {

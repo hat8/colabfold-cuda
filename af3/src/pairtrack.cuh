@@ -1887,7 +1887,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           }
           return;
         }
-        half* t2 = scratch<half>("tri.t2whole", cs8 * C);
+        // (a small sm_120 card: the output kernel makes the gate, no t2 is written or read)
+        const bool outG8 = into(pair) == pair && live::planes(pre, C) == C && f8a::triOutG8Takes(pb, pair, np8, C);
+        half* t2 = outG8 ? nullptr : scratch<half>("tri.t2whole", cs8 * C);
         RectMap rm; rm.T = !outgoing;
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
@@ -1980,7 +1982,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (outgoing) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
 #endif
-          if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+          if (outG8) {
+            if (!in8) { fprintf(stderr, "triOutG8K wants triIn8K\n"); lfExit(1); }
+            f8a::triOutG8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, n, np8, !outgoing);
+          } else if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                         Wh(pre + ".outputProjection"), t2q, into(pair), n, np8, nullptr, {}, nullptr, true, K);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
@@ -3225,9 +3230,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           go12::GATE_OUT12.qb = gateBias;
         }
 #endif
-        // (sm_120's FP8 chunk, not --approx - its flash8hSm12K reads f16 queries, as #299's kernel does on 150 SMs and more: the queries e4m3 out of gridInK, GRID_Q8)
+        // (sm_120's FP8 chunk, where #299's kernel, on 150 SMs and more, reads f16 queries: the queries e4m3 out of gridInK, or gridIn8hSm12K under --approx, GRID_Q8)
         GRID_Q8 = GridQ8{};
-        if (gridQ8Built() && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !lfmath::allowApprox() && !tc5a::ready() && C == 128 && Wd == 128) GRID_Q8.qs = scale * LOG2E;
+        if ((lfmath::allowApprox() ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) GRID_Q8.qs = scale * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From gp12::minTokens(), 240 for gridInK: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)

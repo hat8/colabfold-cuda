@@ -101,6 +101,23 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
                n, np, cs, r, STREAM);
   return true;
 }
+// the triangle's output with its gate made there (triout8g.cuh): asked BEFORE triIn8, which then writes no gate. prod, pair: 16-byte aligned.
+// (whole block, RTX PRO 4000: +0.9% at 208 to 224 tokens, level at 232 and 240, -0.7% at 256, -1.7% at 263, -2.4% at 400, -2.9% at 1,000)
+inline bool triOutG8Takes(const void* prod, const void* pair, int np, int C) {
+  if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || ccOf() != 120 || gemm16Sms() >= 114 || C != 128 || np < 240 || np % 16 || !triIn8Applies(C) ||
+      !fitsSmem(triOutG8Smem()) || (((uintptr_t)prod | (uintptr_t)pair) & 15)) return false;
+  static LF_TLS int ready = -1;
+  if (ready < 0) {
+    if (capturingNow()) return false;          // (a kernel first met inside a capture is refused in the graph; pass 0 is eager)
+    ready = triOutG8Compiled();
+  }
+  return ready == 1;
+}
+inline void triOutG8(const std::string& pre, const half* wt, const __nv_bfloat16* prod, float* pair, int n, int np, bool tr) {
+  const E4& w = triTiles8(pre + ".triIn#8", wt, 128);
+  launchTriOutG8(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), triangleOutTiles(Wh(pre + ".outputProjection"), 128, 32),
+                 W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt + 4 * 128 * 128, w.inv / XN_SCALE, pair, n, np, tr, gemm16Sms(), STREAM);
+}
 // the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply
 inline bool transition8(float* x, size_t rows, int C, int I, const std::string& pre) {
   constexpr int WM = 8;

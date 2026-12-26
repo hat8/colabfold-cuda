@@ -2164,8 +2164,8 @@ inline unsigned* gridInOvf() {
 // The queries e4m3 out of the projection (with kv8, flash8's chunk; sokrypton's e0d3ea09): flash8 turns each f16 query into
 // e4m3 as it loads it, so the projection writes those bytes itself (the query times qs, rounded to f16 and then e4m3: bit for
 // bit what flash8 made) at the head of qkvg's q quarter - 128 bytes a position written and read where 256 were.
-// The caller arms qs; gridInAt passes it on and says so (`done`), and the caller tells flash8Run. Any other
-// projection leaves `done` down and the queries f16.
+// The caller arms qs; gridInAt or, under --approx, gridIn8hSm12K takes it and says so (`done`), and the caller tells flash8Run. Any
+// other projection leaves `done` down and the queries f16.
 struct GridQ8 { float qs = 0.f; bool done = false; };
 inline LF_TLS GridQ8 GRID_Q8;
 // the launchers on raw pointers (AF2 calls these with its own weights and biases), then AF3's by name

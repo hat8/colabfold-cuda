@@ -89,7 +89,7 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
               const uint8_t* __restrict__ W8, const half* __restrict__ Wq, float inv0, float inv1, float inv2,
               half* __restrict__ out, int n, unsigned q0, unsigned rows, bool tr, const half* __restrict__ Wb,
               half* __restrict__ bias, int heads, int stride, bool swap, uint8_t* __restrict__ kv8, uint8_t* __restrict__ vt8,
-              unsigned wlo, unsigned wRows, int steps, unsigned* __restrict__ pvOvf) {
+              unsigned wlo, unsigned wRows, int steps, unsigned* __restrict__ pvOvf, float q8s) {   // q8s: q e4m3 at the head of its row, times q8s (GRID_Q8); 0: f16
 #if GIN8H12_DEVICE
   constexpr int C = 128, NQ = 512, WQ = NQ / 4, KS = C / 16, ST = 16384;
   constexpr float L2E = 1.4426950408889634f;        // (= flash.cuh's LOG2E, gridInK's bias scale)
@@ -252,6 +252,13 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
       if (s == 1 || s == 2) {
         *reinterpret_cast<uint2*>(kv8 + (s == 2 ? (size_t)wRows * WQ : (size_t)0) + wr * WQ + col + c * 8) =
             make_uint2(e2(h.x) | e2(h.y) << 16, e2(h.z) | e2(h.w) << 16);
+      } else if (s == 0 && q8s != 0.f) {
+        auto q2 = [&](uint32_t u) {                   // (flash8hSm12K's own: times the attention's scale in f16, then e4m3)
+          const float2 f = __half22float2(*reinterpret_cast<const half2*>(&u));
+          const half2 v = __floats2half2_rn(f.x * q8s, f.y * q8s);
+          return e2(*reinterpret_cast<const uint32_t*>(&v)) & 0xFFFFu;
+        };
+        *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + wr * NQ) + col + c * 8) = make_uint2(q2(h.x) | q2(h.y) << 16, q2(h.z) | q2(h.w) << 16);
       } else {
         *reinterpret_cast<uint4*>(out + wr * NQ + (s == 0 ? 0 : 3 * WQ) + col + c * 8) = h;
       }
@@ -415,7 +422,7 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
 #else
   (void)pair; (void)lnScale; (void)lnOffset; (void)W8; (void)Wq; (void)inv0; (void)inv1; (void)inv2; (void)out; (void)n; (void)q0;
   (void)rows; (void)tr; (void)Wb; (void)bias; (void)heads; (void)stride; (void)swap; (void)kv8; (void)vt8; (void)wlo; (void)wRows; (void)steps;
-  (void)pvOvf;
+  (void)pvOvf; (void)q8s;
 #endif
 }
 
@@ -450,13 +457,13 @@ void quantize(const half* Wq, uint8_t* W8, const int kq[3], cudaStream_t stream)
 void launch(bool pairBf16, const float* pair, const float* lnScale, const float* lnOffset, const uint8_t* W8, const half* Wq,
             const float inv[3], half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads,
             int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t wRows, bool noGate, unsigned* pvOvf,
-            cudaStream_t stream) {
+            float q8s, cudaStream_t stream) {
   if (rows == 0) return;
   const unsigned blocks = vt8 ? (unsigned)((rows / n * (((size_t)n + 15) / 16) + 7) / 8) : (unsigned)((rows + 127) / 128);
   const int steps = noGate ? 3 : 5;
   const auto go = [&](auto k) {
     k<<<blocks, 256, SMEM, stream>>>(pair, lnScale, lnOffset, W8, Wq, inv[0], inv[1], inv[2], out, n, (unsigned)q0, (unsigned)rows,
-        tr, Wb, bias, heads, stride, swap, kv8, vt8, (unsigned)wlo, (unsigned)wRows, steps, pvOvf);
+        tr, Wb, bias, heads, stride, swap, kv8, vt8, (unsigned)wlo, (unsigned)wRows, steps, pvOvf, q8s);
   };
   if (pairBf16) { if (vt8) go(gridIn8hSm12K<P16, true>); else go(gridIn8hSm12K<P16, false>); }
   else { if (vt8) go(gridIn8hSm12K<float, true>); else go(gridIn8hSm12K<float, false>); }
