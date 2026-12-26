@@ -202,11 +202,10 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   std::vector<int> order; for (auto& [e_, v] : byEquiv) order.push_back(e_);
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return byEquiv[a] < byEquiv[b]; });
   bool haveBest = false;
-  int bestMatched = -1;
   double bestCost = std::numeric_limits<double>::infinity();
   std::map<int, int> best;
   for (int t = 0; t < nT; ++t) {
-    double cost = 0; int matched = 0; std::map<int, int> asg;
+    double cost = 0; std::map<int, int> asg;
     for (int e_ : order) {
       const auto& in = byEnt[e_];
       const int nI = (int)in.size();
@@ -225,7 +224,6 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
         size_t pn = 0; for (size_t u = 1; u < w.size(); ++u) if (w[u] < w[pn]) pn = u;
         if (w[pn] == unavailable) break;
         cost += w[pn] * nmod[in[k]];
-        ++matched;
         const int iNat = (int)(pn / nI), iPred = (int)(pn % nI);
         auto owner = std::find(source.begin(), source.end(), in[iNat]);
         std::swap(source[iPred], *owner);
@@ -234,9 +232,7 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
       }
       for (int b = 0; b < nI; ++b) if (nmod[in[b]] > 0) asg[in[b]] = source[b];
     }
-    if (!haveBest || matched > bestMatched || (matched == bestMatched && cost < bestCost)) {
-      haveBest = true; bestMatched = matched; bestCost = cost; best = asg;
-    }
+    if (!haveBest || cost < bestCost) { haveBest = true; bestCost = cost; best = asg; }      // (the cost alone, as RF3 does)
   }
   // the relabelled truth over the crop
   std::fill(xt.begin(), xt.end(), 0.0); std::fill(gm.begin(), gm.end(), 0.0);
