@@ -15,6 +15,9 @@
 #ifndef LF_PAIRFUSE80
 #define LF_PAIRFUSE80 1
 #endif
+#ifndef LF_PAIRFUSE80_SM89
+#define LF_PAIRFUSE80_SM89 1
+#endif
 
 namespace pairfuse80 {
 
@@ -1271,7 +1274,7 @@ inline int smCount() {
 inline bool onAmpere() {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   const int cc = ccOf();
-  return cc >= 80 && cc < 89 && bf16Kernels();
+  return ((cc >= 80 && cc < 89) || (LF_PAIRFUSE80_SM89 && cc == 89)) && bf16Kernels();
 #else
   return false;
 #endif
