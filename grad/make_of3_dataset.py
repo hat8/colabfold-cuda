@@ -19,6 +19,7 @@ first - the same threshold, a simpler aligner. An interface's cluster is the pai
 import argparse
 import gzip
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -100,7 +101,7 @@ def main():
         st = gemmi.read_structure(path)
         res = st.resolution
         if pdb in ids:
-            if not res or res > a.max_resolution:
+            if res is None or not math.isfinite(res) or res <= 0 or res > a.max_resolution:
                 print(f"{pdb}: resolution {res} - left out (above {a.max_resolution} A or none)"); continue
             date = release_date(path)
             if a.released_before and (date is None or date >= a.released_before):
@@ -114,7 +115,8 @@ def main():
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             print(f"{pdb}: the example builder failed:\n{r.stderr[-2000:]}"); continue
-        print(f"{pdb}: {r.stdout.strip().splitlines()[-1]}")
+        summary = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "ok"
+        print(f"{pdb}: {summary}")
         built[pdb] = out
     # ---- clusters
     chains = {}       # (pdb, chain index) -> (kind, key material)
@@ -129,13 +131,18 @@ def main():
         # OpenFold3's clustering (core/data/primitives/caches/clustering.py), its command and settings
         import tempfile, csv
         prots = {f"{p}_{i}": chains[(p, i)][1] for (p, i) in chains if chains[(p, i)][0] == "protein" and len(chains[(p, i)][1]) >= 10}
-        with tempfile.TemporaryDirectory() as tmp:
-            fa = os.path.join(tmp, "seqs.fa")
-            with open(fa, "w") as f:
-                for k in sorted(prots): f.write(f">{k}\n{prots[k]}\n")
-            subprocess.run([a.mmseqs, "easy-cluster", fa, os.path.join(tmp, "clusterRes"), tmp, "--min-seq-id", "0.4", "-c", "0.8",
-                            "--cov-mode", "0", "-s", "8", "--max-seqs", "1000", "--cluster-mode", "0", "-v", "1"], check=True)
-            rep_of = {row[1]: row[0] for row in csv.reader(open(os.path.join(tmp, "clusterRes_cluster.tsv")), delimiter="\t")}
+        rep_of = {}
+        if prots:
+            with tempfile.TemporaryDirectory() as tmp:
+                fa = os.path.join(tmp, "seqs.fa")
+                mmseqs_tmp = os.path.join(tmp, "mmseqs_tmp")
+                os.makedirs(mmseqs_tmp, exist_ok=True)
+                with open(fa, "w") as f:
+                    for k in sorted(prots): f.write(f">{k}\n{prots[k]}\n")
+                subprocess.run([a.mmseqs, "easy-cluster", fa, os.path.join(tmp, "clusterRes"), mmseqs_tmp, "--min-seq-id", "0.4", "-c", "0.8",
+                                "--cov-mode", "0", "-s", "8", "--max-seqs", "1000", "--cluster-mode", "0", "-v", "1"], check=True)
+                with open(os.path.join(tmp, "clusterRes_cluster.tsv")) as tf:
+                    rep_of = {row[1]: row[0] for row in csv.reader(tf, delimiter="\t")}
         for (p, i), (kind, seq) in chains.items():
             key = f"{p}_{i}"
             cluster[(p, i)] = f"p:{rep_of[key]}" if key in rep_of else f"{kind}:{seq}"
