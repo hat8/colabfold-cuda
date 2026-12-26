@@ -1008,10 +1008,10 @@ static bool setDynSmem(K kernel, size_t bytes) {
   return true;
 }
 
-// two c blocks at once on the cards it was measured on (RTX PRO 4000, 70 SMs)
+// two c blocks at once (RTX PRO 4000, 70 SMs, by its author; RTX PRO 6000, 188 SMs)
 static bool mxCb2() {
   static const int sms = [] { int d = 0, v = 0; (void)(cudaGetDevice(&d)); (void)(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d)); return v; }();
-  return LF_OPM_CB2_SM12 && sms > 0 && sms < 114;
+  return LF_OPM_CB2_SM12 && sms > 0;
 }
 static int MX_NCB = 1;
 

@@ -6401,7 +6401,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #ifndef LF_PREG_WIN12
 #define LF_PREG_WIN12 1      // 0: a level a step
 #endif
-    if (LF_PREG_WIN12 && winForm && !f.preWinWant && ccOf() == 120 && tri90::smCount() < 114) {
+    if (LF_PREG_WIN12 && winForm && !f.preWinWant && ccOf() == 120) {
       const size_t level = (size_t)n * (ldn + ldr) * 2;
       const int w = std::min<int>(S, (int)std::min<size_t>(16, ((size_t)1 << 30) / level));
       // (asked with what the lever below adds to its own question: a yes here that it answers no would lose the one level too)

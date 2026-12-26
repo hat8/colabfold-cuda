@@ -185,7 +185,7 @@ in8K(const float* __restrict__ msa, const float* __restrict__ lnS, const float* 
     __syncthreads();
   }
 }
-inline bool on8(int Cm, int o) { return LF_OPM_IN12 && ccOf() == 120 && tri90::smCount() < 114 && Cm == CM && o == O; }
+inline bool on8(int Cm, int o) { return LF_OPM_IN12 && ccOf() == 120 && Cm == CM && o == O; }
 inline void run8(const float* msa, const float* lnS, const float* lnO, half* att, const float* lnS1, const float* lnO1, const half* wl,
                  const half* wr, const float* mask, half* L, half* Rr, size_t rows) {
   const unsigned nb = (unsigned)((rows + R * NT8 - 1) / (R * NT8));
