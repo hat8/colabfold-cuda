@@ -2372,9 +2372,12 @@ inline bool bf16Kernels() {
 #ifndef LF_GRID_Q8
 #define LF_GRID_Q8 1
 #endif
-// ...under --approx too (gridIn8hSm12K, flash8hSm12K). -DLF_GRID_Q8H=0: f16 there
+// ...under --approx too (gridIn8hSm12K/gridInK, flash8hSm12K). -DLF_GRID_Q8H=0: f16 there
 #ifndef LF_GRID_Q8H
 #define LF_GRID_Q8H 1
+#endif
+#ifndef LF_GRID_Q8H_SM89
+#define LF_GRID_Q8H_SM89 1
 #endif
 #ifndef LF_GRID_Q8_SM89
 #define LF_GRID_Q8_SM89 1
@@ -2384,9 +2387,9 @@ inline bool bf16Kernels() {
 #else
 #define LF_GRID_Q8_DEVICE 0
 #endif
-// (an sm_120 card may be running sm_89's code, whose flash8hSm12K has no e4m3 queries)
+// (an sm_120 card may be running sm_89's code; gate sm_89 behind LF_GRID_Q8_SM89 && LF_GRID_Q8H_SM89)
 inline bool gridQ8hBuilt() {
-  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && LF_GRID_Q8H && a.ptxVersion == 120; }();
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && LF_GRID_Q8H && (a.ptxVersion == 120 || (LF_GRID_Q8_SM89 && LF_GRID_Q8H_SM89 && a.ptxVersion == 89)); }();
   return on;
 }
 inline bool gridQ8Built() {
