@@ -1,4 +1,5 @@
 // 16-bit Hopper 4x4 PV_HACC triangle attention kernels.
+#define LF_FL16_4X4_TU 1
 #include "flash90_4x4_common.cuh"
 
 namespace fl90 {
@@ -826,6 +827,10 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   if (p.qBytes && (!LF_Q16_BYTES || !useApprox)) {
     fprintf(stderr, "flash90_4x4: p.qBytes requires LF_Q16_BYTES && useApprox (n=%d, outSc=%g)\n", p.n, p.outSc);
+    exit(1);
+  }
+  if (p.out8 && (!LF_O16_BYTES || !useApprox || GATED)) {
+    fprintf(stderr, "flash90_4x4: p.out8 requires LF_O16_BYTES && useApprox && !GATED (n=%d, outSc=%g)\n", p.n, p.outSc);
     exit(1);
   }
   const int grid = std::min(p.items, sms);
