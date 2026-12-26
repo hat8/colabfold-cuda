@@ -383,9 +383,13 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   }
   R.match = best;
   // ---- the atoms (AtomPermutation): residues by reference space, in the crop's order
-  // For bonded inputs use the same file keys as the bond resolver. Keep the legacy unbonded path unchanged.
-  const auto& chainKey = P.bonds.empty() || P.keyAsym.empty() ? P.asym : P.keyAsym;
+  // The featuriser can move a residue to another chain. Truth atoms and perms.txt use its original chain.
+  const auto& chainKey = P.keyAsym.size() == (size_t)P.n ? P.keyAsym : P.asym;
   auto component = [&](int t) { return std::make_pair(chainKey[t], P.ri[t]); };
+  auto matchedTok = [&](int t) {
+    const int g = best.at(P.asym[t]);
+    return g == P.asym[t] ? t : labelTok.at({g, P.molTok[t]});
+  };
   std::vector<std::pair<size_t, size_t>> res;
   for (size_t i = 0; i < A; ++i) {
     const int t = keep[atoms[i].k];
@@ -398,30 +402,39 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
     const int n = (int)(hi - lo);
     int resolved = 0; for (size_t i = lo; i < hi; ++i) resolved += gm[i] > 0;
     if (resolved < 3) continue;
-    const int t0 = keep[atoms[lo].k];
+    const int t0 = matchedTok(keep[atoms[lo].k]);
     auto pit = P.perms.find(component(t0));
     if (pit == P.perms.end() || pit->second.empty()) continue;
     std::map<std::string, int> idx;
     for (size_t i = lo; i < hi; ++i) idx[P.name[(size_t)keep[atoms[i].k] * D + atoms[i].s]] = (int)(i - lo);
     std::set<std::vector<int>> uniq;
     const auto& base = pit->second[0];
-    for (const auto& nm : pit->second) {
-      if (nm.size() != base.size()) continue;
-      std::vector<int> p(n); for (int i = 0; i < n; ++i) p[i] = i;
-      bool ok = true;
-      for (size_t q = 0; q < base.size() && ok; ++q) {
-        auto a = idx.find(base[q]);
-        if (a == idx.end()) continue;
-        auto b = idx.find(nm[q]);
-        if (b == idx.end()) { ok = false; break; }
-        const Atom& atom = atoms[lo + a->second];
-        if (a->second != b->second && bonds.pinned.count(keep[atom.k] * D + atom.s)) { ok = false; break; }
-        p[a->second] = b->second;
+    // Validate full-row bijectivity on the component naming before projecting onto crop slots.
+    std::map<std::string, size_t> seen;
+    for (const auto& name : base) seen.emplace(name, 0);
+    if (seen.size() == base.size()) {
+      for (size_t row = 1; row < pit->second.size(); ++row) {
+        const auto& nm = pit->second[row];
+        if (nm.size() != base.size()) continue;
+        std::vector<int> p(n); for (int i = 0; i < n; ++i) p[i] = i;
+        bool ok = true;
+        for (size_t q = 0; q < base.size() && ok; ++q) {
+          auto target = seen.find(nm[q]);
+          if (target == seen.end() || target->second == row) { ok = false; break; }
+          target->second = row;
+          auto a = idx.find(base[q]);
+          if (a == idx.end()) continue;
+          auto b = idx.find(nm[q]);
+          if (b == idx.end()) { ok = false; break; }
+          const Atom& atom = atoms[lo + a->second];
+          if (a->second != b->second && bonds.pinned.count(matchedTok(keep[atom.k]) * D + atom.s)) { ok = false; break; }
+          p[a->second] = b->second;
+        }
+        if (!ok) continue;
+        std::vector<char> hit(n, 0); for (int v : p) hit[v] = 1;
+        if (std::count(hit.begin(), hit.end(), 1) != n) continue;
+        uniq.insert(p);
       }
-      if (!ok) continue;
-      std::vector<char> hit(n, 0); for (int v : p) hit[v] = 1;
-      if (std::count(hit.begin(), hit.end(), 1) != n) continue;
-      uniq.insert(p);
     }
     Sym S{lo, hi, {}};
     std::vector<int> id(n); for (int i = 0; i < n; ++i) id[i] = i;
