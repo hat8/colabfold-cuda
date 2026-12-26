@@ -275,12 +275,20 @@ static void launchGoutGinImpl(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
       }
       if (gatherE8) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires qkvE8\n"); exit(1); }
       if (gg3wg) {
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+        constexpr size_t sm3 = gridbias90::biased<PG> ? LayGGBias3::SMEM : LayGG_<3>::SMEM;
+#endif
         if (ggK136) {
           if (pk) { static LF_TLS bool a=false; go3(goutgGin90K<true, true, PG, true, true, false, true, true, true, true, 3>, a, LayGG_<3>::K136_SMEM, p); }
           else    { static LF_TLS bool a=false; go3(goutgGin90K<true, true, PG, true, true, false, true, true, false, true, 3>, a, LayGG_<3>::K136_SMEM, p); }
         } else {
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+          if (pk) { static LF_TLS bool a=false; go3(goutgGin90K<true, true, PG, true, true, false, true, false, true, true, 3>, a, sm3, p); }
+          else    { static LF_TLS bool a=false; go3(goutgGin90K<true, true, PG, true, true, false, true, false, false, true, 3>, a, sm3, p); }
+#else
           if (pk) { static LF_TLS bool a=false; go3(goutgGin90K<true, true, PG, true, true, false, true, false, true, true, 3>, a, LayGG_<3>::SMEM, p); }
           else    { static LF_TLS bool a=false; go3(goutgGin90K<true, true, PG, true, true, false, true, false, false, true, 3>, a, LayGG_<3>::SMEM, p); }
+#endif
         }
         return;
       }

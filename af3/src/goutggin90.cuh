@@ -47,6 +47,21 @@ struct LayGG_ {
 using LayGG = LayGG_<2>;
 using LayGG136 = LayGG_<2>;
 
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+struct LayGGBias3 {
+  // Seven mbarriers occupy [BAR_O, BAR_O+56). DYN's six tile IDs occupy
+  // [BAR_O+64, BAR_O+88). Metadata uses the remaining aligned padding.
+  static constexpr int META_REL = 96, META_BYTES = 16;
+  static constexpr int BIAS_O = LayGG_<3>::AF_O;
+  static constexpr int SMEM = BIAS_O + 128 * sizeof(float);
+  static_assert(META_REL >= 64 + 2 * 3 * sizeof(int) && META_REL + META_BYTES <= 128,
+                "3-WG bias metadata overlaps barriers/tile IDs");
+  // Cache only the gate vector: allow for the reported 1024 static bytes in
+  // addition to dynamic SMEM. K136 keeps its allocation and indirect loads.
+  static_assert(SMEM + 1024 <= 232448, "3-WG bias cache including static allowance");
+};
+#endif
+
 struct LayGGE8 {
   static constexpr int RW = 2, NTHR = RW * 128, HTILE = 16384;
   static constexpr int WOUT_O = 0;
@@ -261,6 +276,32 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 
   const int tid = threadIdx.x, cw = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const bool issuer = (wiw == 0 && lane == 0);
+
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+  // 2-WG variants use holes already present in their launch allocation:
+  // QKV_E8+K136 embeds Wb in Wk, freeing WB; 2-WG GO_E8 leaves half of Wout
+  // unused; non-edge folded F16 launches reserve the unused affine vectors.
+  // 3-WG non-K136 launches additionally reserve just the gate vector at AF_O.
+  constexpr bool CACHE_BIAS = BIASED && ((QKV_E8 && K136) ||
+      (GO_E8 && !QKV_E8 && (RW == 2 || !K136)) || (!GO_E8 && SM && FOLD && !K136 && !EDGE && RW == 2));
+  constexpr int BIAS_O = QKV_E8 ? LayGGE8::WB_O : (GO_E8 && RW == 2 ? 16384 : L::AF_O);
+  static_assert(!CACHE_BIAS || BIAS_O + (RW == 3 ? 512 : 1024) <=
+      (RW == 3 ? LayGGBias3::SMEM : (QKV_E8 ? LayGGE8::BAR_O : (GO_E8 ? L::WG_O : L::SMEM))), "grid bias cache bounds");
+  float* sGateBias = reinterpret_cast<float*>(smem + BIAS_O);
+  float* sOutBias = sGateBias + 128;
+  uint8_t* sBiasMeta = smem + BAR_OFF + LayGGBias3::META_REL;
+  if constexpr (BIASED && RW == 3) {
+    if constexpr (CACHE_BIAS) {
+      gridbias90::stageMask(reinterpret_cast<unsigned*>(sBiasMeta), p.gateBias, p.outBias, tid);
+      if (tid == 0) reinterpret_cast<const float**>(sBiasMeta)[1] = p.outBias;
+    } else
+      gridbias90::stagePointers(reinterpret_cast<const float**>(sBiasMeta), p.gateBias, p.outBias, tid);
+  }
+  if constexpr (CACHE_BIAS) {
+    gridbias90::stage(sGateBias, p.gateBias, tid);
+    if constexpr (RW != 3) gridbias90::stage(sOutBias, p.outBias, tid);
+  }
+#endif
 
   if (tid == 128) {
     barInit(wBar, 1);
@@ -699,7 +740,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         uint32_t xa, xb;
         if constexpr (RW == 3) {
           const uint32_t* r = reinterpret_cast<const uint32_t*>(sXY0 + cur * L::HTILE + (nb >> 3) * 8192 + swz(rl, (nb & 7) * 16) + 4 * q);
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+          // Keep just this channel pair live, rather than hoisting the tile.
+          xa = lds32(r); xb = lds32(r + 8 * 128 / 4);
+#else
           xa = r[0]; xb = r[8 * 128 / 4];
+#endif
         } else if constexpr (X_E8 && !X_W) {
           const uint16_t a = (uint16_t)(g0[nb >> 1] >> (16 * (nb & 1)));
           const uint16_t b = (uint16_t)(g1[nb >> 1] >> (16 * (nb & 1)));
@@ -719,10 +765,21 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
         const int c = 8 * nb + 2 * q;
         const float mul = GO_E8 ? 2.f : 1.f;  // undone by e8io after Wout
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+        const auto bias = [&] {
+          if constexpr (RW == 3) return gridbias90::loadStoredPair<CACHE_BIAS, 1>(sGateBias, sBiasMeta, c);
+          else return gridbias90::loadPair<CACHE_BIAS>(p.gateBias, sGateBias, c);
+        }();
+        const uint32_t oa = packH(mul * (a.x * sg(gridbias90::addValue(ga.x, bias.lo, bias.present))),
+                                  mul * (a.y * sg(gridbias90::addValue(ga.y, bias.hi, bias.present))));
+        const uint32_t ob = packH(mul * (b.x * sg(gridbias90::addValue(gb.x, bias.lo, bias.present))),
+                                  mul * (b.y * sg(gridbias90::addValue(gb.y, bias.hi, bias.present))));
+#else
         const uint32_t oa = packH(mul * (a.x * sg(gridbias90::add(ga.x, p.gateBias, c))),
                                   mul * (a.y * sg(gridbias90::add(ga.y, p.gateBias, c + 1))));
         const uint32_t ob = packH(mul * (b.x * sg(gridbias90::add(gb.x, p.gateBias, c))),
                                   mul * (b.y * sg(gridbias90::add(gb.y, p.gateBias, c + 1))));
+#endif
         if constexpr (GO_E8) {
           const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
           go8[st][2 * hh] |= e8x2h(oa) << sh;
@@ -889,6 +946,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       uint32_t n0, n1;
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+      if constexpr (BIASED && RW == 3) {
+        // sP is unchanged until the stmatrix loop below; the next TMA load is
+        // issued later still. Kill all 32 LN1 pair registers across Wg/Wout.
+        const uint32_t* r = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (nb & 7) * 16) + 4 * q);
+        x0[nb] = lds32(r); x1[nb] = lds32(r + 8 * 128 / 4);
+      }
+#endif
       if constexpr (BIASED) {
         float2 a, b;
         if constexpr (HACC && !GO_E8) {
@@ -900,10 +965,21 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
         const float sc = GO_E8 ? p.e8io : 1.f;
         const int c = 8 * nb + 2 * q;
+#if LF_GRIDBIAS90_FAST && (!defined(AF3_GG_FAST) || AF3_GG_FAST)
+        const auto bias = [&] {
+          if constexpr (RW == 3) return gridbias90::loadStoredPair<false, 2>(nullptr, sBiasMeta, c);
+          else return gridbias90::loadPair<CACHE_BIAS>(p.outBias, sOutBias, c);
+        }();
+        n0 = packB(gridbias90::residualValue(bflo(x0[nb]), a.x, sc, bias.lo, bias.present),
+                   gridbias90::residualValue(bfhi(x0[nb]), a.y, sc, bias.hi, bias.present));
+        n1 = packB(gridbias90::residualValue(bflo(x1[nb]), b.x, sc, bias.lo, bias.present),
+                   gridbias90::residualValue(bfhi(x1[nb]), b.y, sc, bias.hi, bias.present));
+#else
         n0 = packB(gridbias90::residual(bflo(x0[nb]), a.x, sc, p.outBias, c),
                    gridbias90::residual(bfhi(x0[nb]), a.y, sc, p.outBias, c + 1));
         n1 = packB(gridbias90::residual(bflo(x1[nb]), b.x, sc, p.outBias, c),
                    gridbias90::residual(bfhi(x1[nb]), b.y, sc, p.outBias, c + 1));
+#endif
       } else if constexpr (GO_E8) {
         n0 = packB(fmaf(accA[4 * nb], p.e8io, bflo(x0[nb])),     fmaf(accA[4 * nb + 1], p.e8io, bfhi(x0[nb])));
         n1 = packB(fmaf(accA[4 * nb + 2], p.e8io, bflo(x1[nb])), fmaf(accA[4 * nb + 3], p.e8io, bfhi(x1[nb])));

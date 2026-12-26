@@ -2010,6 +2010,25 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   };
 
   const float actScT = W1H ? fminf(16.f, 8192.f * p.inv1) : 16.f;
+#if LF_GRIDBIAS90_FAST
+  // GO_E8 folds LN1 into Wg, leaving its two FP32 affine vectors unused.
+  // The final 16 bytes follow ALL mbarriers (including readyW2 when enabled).
+  // Cache presence there for GO_E8, or the two source pointers for explicit LN1.
+  // Neither form keeps global bias pointers/null predicates live in consumers.
+  constexpr int BIAS_META_O = L::SMEM - 16;
+  static_assert(BIAS_META_O >= L::BAR_O + (L::NCWG + 2 + 2 * L::NSLOT + 1 + int(W2RES)) * 8,
+                "grid bias metadata overlaps goutTrans3K barriers");
+  uint8_t* sBiasMeta = smem + BIAS_META_O;
+  if constexpr (BIASED) {
+    if constexpr (GO_E8) {
+      gridbias90::stage(sGmG, p.gateBias, tid);
+      gridbias90::stage(sBtG, p.ob, tid);
+      gridbias90::stageMask(reinterpret_cast<unsigned*>(sBiasMeta), p.gateBias, p.ob, tid);
+    } else {
+      gridbias90::stagePointers(reinterpret_cast<const float**>(sBiasMeta), p.gateBias, p.ob, tid);
+    }
+  }
+#endif
   if (tid < gout90::C) {
     if constexpr (!GO_E8) { sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid]; }
     sGmT[tid] = actScT * p.gmT[tid]; sBtT[tid] = actScT * p.btT[tid];
@@ -2284,13 +2303,33 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         return packH(gridbias90::gateHalf(a, halfScale, p.gateBias, c), gridbias90::gateHalf(b, halfScale, p.gateBias, c + 1));
       } else return packH(halfScale * a, halfScale * b);
     };
+#if LF_GRIDBIAS90_FAST
+    auto gatePairH = [&](int nb, float halfScale, uint32_t& v0, uint32_t& v1) {
+      if constexpr (BIASED) {
+        const auto b = gridbias90::loadStoredPair<GO_E8, 1>(sGmG, sBiasMeta, 8 * nb + 2 * q);
+        v0 = packH(gridbias90::gateHalfValue(acc[4 * nb], halfScale, b.lo, b.present),
+                   gridbias90::gateHalfValue(acc[4 * nb + 1], halfScale, b.hi, b.present));
+        v1 = packH(gridbias90::gateHalfValue(acc[4 * nb + 2], halfScale, b.lo, b.present),
+                   gridbias90::gateHalfValue(acc[4 * nb + 3], halfScale, b.hi, b.present));
+      }
+    };
+#endif
     if constexpr (GO_E8 && X_E8) {
       const float hg = p.e8hg;
       uint32_t tA[16], tB[16];
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
+#if LF_GRIDBIAS90_FAST
+        uint32_t v0, v1;
+        if constexpr (BIASED) gatePairH(nb, hg, v0, v1);
+        else {
+          v0 = gateH(acc[4 * nb], acc[4 * nb + 1], hg, 8 * nb + 2 * q);
+          v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], hg, 8 * nb + 2 * q);
+        }
+#else
         const uint32_t v0 = gateH(acc[4 * nb], acc[4 * nb + 1], hg, 8 * nb + 2 * q);
         const uint32_t v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], hg, 8 * nb + 2 * q);
+#endif
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tA[nb]) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tB[nb]) : "r"(v1));
       }
@@ -2338,8 +2377,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+#if LF_GRIDBIAS90_FAST
+        uint32_t v0, v1;
+        if constexpr (BIASED) gatePairH(nb, hg, v0, v1);
+        else {
+          v0 = gateH(acc[4 * nb], acc[4 * nb + 1], hg, 8 * nb + 2 * q);
+          v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], hg, 8 * nb + 2 * q);
+        }
+#else
         const uint32_t v0 = gateH(acc[4 * nb], acc[4 * nb + 1], hg, 8 * nb + 2 * q);
         const uint32_t v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], hg, 8 * nb + 2 * q);
+#endif
         uint32_t t0, t1, g0, g1;
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
@@ -2363,8 +2411,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+#if LF_GRIDBIAS90_FAST
+        uint32_t v0, v1;
+        if constexpr (BIASED) gatePairH(nb, 0.5f, v0, v1);
+        else {
+          v0 = gateH(acc[4 * nb], acc[4 * nb + 1], 0.5f, 8 * nb + 2 * q);
+          v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], 0.5f, 8 * nb + 2 * q);
+        }
+#else
         const uint32_t v0 = gateH(acc[4 * nb], acc[4 * nb + 1], 0.5f, 8 * nb + 2 * q);
         const uint32_t v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], 0.5f, 8 * nb + 2 * q);
+#endif
         uint32_t t0, t1;
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
@@ -2387,15 +2444,22 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     }
     }
     wgCommit();
-    // ---- the residual: overlap pair SMEM reload + pEmpty release with Wout WGMMA when GO_E8 frees 16 regs
+    // ---- the residual: the original GO_E8 path overlaps reload with Wout;
+    // FAST biased consumers stream pair words below to reduce peak liveness.
     uint32_t af8[4][4] = {};
     {
       uint32_t x0[16], x1[16];
       if constexpr (GO_E8) {
+#if LF_GRIDBIAS90_FAST
+        if constexpr (!BIASED) {
+#endif
         ldTile128(x0, x1, uPw, wiw, ln);
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (generic reads before the next tile's TMA overwrite)
         __syncwarp();
         if (ln == 0) barArrive(pEmpty);
+#if LF_GRIDBIAS90_FAST
+        }
+#endif
       }
       wgWait0();
       fenceF(acc);
@@ -2405,15 +2469,45 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       } else {
 #pragma unroll
         for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+#if LF_GRIDBIAS90_FAST
+        if constexpr (!BIASED) {
+#endif
         ldTile128(x0, x1, uPw, wiw, ln);
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncwarp();
         if (ln == 0) barArrive(pEmpty);
+#if LF_GRIDBIAS90_FAST
+        }
+#endif
       }
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
       const float io = GO_E8 ? p.e8io : 1.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
+#if LF_GRIDBIAS90_FAST
+        uint32_t v0, v1;
+        if constexpr (BIASED) {
+          // Stream two pair words after Wout completes. The 32-word residual
+          // tile no longer competes with all 64 accumulators (including X_E8).
+          const uint32_t* r = reinterpret_cast<const uint32_t*>(smem + L::P_O + cw * L::HTILE +
+              (nb >> 3) * 8192 + swz(rl, (nb & 7) * 16) + 4 * q);
+          const uint32_t xa = lds32(r), xb = lds32(r + 8 * 128 / 4);
+          const auto b = gridbias90::loadStoredPair<GO_E8, 2>(sBtG, sBiasMeta, 8 * nb + 2 * q);
+          v0 = packB(gridbias90::residualValue(bflo(xa), acc[4 * nb], io, b.lo, b.present),
+                     gridbias90::residualValue(bfhi(xa), acc[4 * nb + 1], io, b.hi, b.present));
+          v1 = packB(gridbias90::residualValue(bflo(xb), acc[4 * nb + 2], io, b.lo, b.present),
+                     gridbias90::residualValue(bfhi(xb), acc[4 * nb + 3], io, b.hi, b.present));
+        } else {
+          v0 = BIASED ? packB(gridbias90::residual(bflo(x0[nb]), acc[4 * nb], io, p.ob, 8 * nb + 2 * q),
+                                             gridbias90::residual(bfhi(x0[nb]), acc[4 * nb + 1], io, p.ob, 8 * nb + 2 * q + 1))
+                            : GO_E8 ? packB(fmaf(acc[4 * nb], io, bflo(x0[nb])), fmaf(acc[4 * nb + 1], io, bfhi(x0[nb])))
+                                    : packB(bflo(x0[nb]) + acc[4 * nb],          bfhi(x0[nb]) + acc[4 * nb + 1]);
+          v1 = BIASED ? packB(gridbias90::residual(bflo(x1[nb]), acc[4 * nb + 2], io, p.ob, 8 * nb + 2 * q),
+                                             gridbias90::residual(bfhi(x1[nb]), acc[4 * nb + 3], io, p.ob, 8 * nb + 2 * q + 1))
+                            : GO_E8 ? packB(fmaf(acc[4 * nb + 2], io, bflo(x1[nb])), fmaf(acc[4 * nb + 3], io, bfhi(x1[nb])))
+                                    : packB(bflo(x1[nb]) + acc[4 * nb + 2],          bfhi(x1[nb]) + acc[4 * nb + 3]);
+        }
+#else
         const uint32_t v0 = BIASED ? packB(gridbias90::residual(bflo(x0[nb]), acc[4 * nb], io, p.ob, 8 * nb + 2 * q),
                                            gridbias90::residual(bfhi(x0[nb]), acc[4 * nb + 1], io, p.ob, 8 * nb + 2 * q + 1))
                           : GO_E8 ? packB(fmaf(acc[4 * nb], io, bflo(x0[nb])), fmaf(acc[4 * nb + 1], io, bfhi(x0[nb])))
@@ -2422,12 +2516,21 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
                                            gridbias90::residual(bfhi(x1[nb]), acc[4 * nb + 3], io, p.ob, 8 * nb + 2 * q + 1))
                           : GO_E8 ? packB(fmaf(acc[4 * nb + 2], io, bflo(x1[nb])), fmaf(acc[4 * nb + 3], io, bfhi(x1[nb])))
                                   : packB(bflo(x1[nb]) + acc[4 * nb + 2],          bfhi(x1[nb]) + acc[4 * nb + 3]);
+#endif
         x0[nb] = v0; x1[nb] = v1;
         s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
         q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
         q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
       }
+#if LF_GRIDBIAS90_FAST
+      // Only the biased path defers pEmpty. Release once per warp, after ALL
+      // streamed P reads, so the producer cannot overwrite an unread channel.
+      if constexpr (BIASED) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#endif
       __syncwarp();
+#if LF_GRIDBIAS90_FAST
+      if constexpr (BIASED) { if (ln == 0) barArrive(pEmpty); }
+#endif
       stTile128(uXw, x0, x1, wiw, ln);                 // (over X: this warp's own rows, read above by this warp)
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
