@@ -42,6 +42,16 @@ class ExportAndA3mTests(unittest.TestCase):
                 found = mod.find_checkpoint(str(base), prefix=prefix)
             self.assertEqual(Path(found), base / prefix / "step-200")
 
+    def test_export_msap_rejects_space_unknown_and_extra_flags(self):
+        # Must be importable without torch and reject space-separated/unknown/empty/extra args.
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            mod = load_module("export_msap_under_test", TOOLS_DIR / "export_msap.py")
+        for bad in (["--weights", "/ckpt"], ["--bogus=1"], ["--weights="], ["out1", "out2"]):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                mod.parse_args(bad)
+        out_dir, src = mod.parse_args(["out_dir", "--weights=/ckpt"])
+        self.assertEqual((out_dir, src), ("out_dir", "/ckpt"))
+
     def test_add_chai1_verifies_before_overwriting_blob(self):
         mod = load_module("add_chai1_under_test", TOOLS_DIR / "add_chai1_structure_to_blob.py")
         with tempfile.TemporaryDirectory() as tmp:
