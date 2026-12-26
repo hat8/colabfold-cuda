@@ -3804,7 +3804,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // nvjet_qqtst_160x128 calls into goutw90K<320> for 1140.43 ms against cuBLAS's 1131.05 ms
           // on the same calls, +0.83%, and the whole fold is level (warm ABBA, +0.155%, inside
           // Mol-1's 0.172% null floor). So 320 is not wired on here: it does not yet earn it.
-          if (!trOutChunk && Wd == C && C == 256 && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
+          // 320 joins 256 on the measured result below, not on symmetry: with the shared weight
+          // block it is -2.89% / -5.17% / -5.23% against cuBLAS at n = 600 / 800 / 1000 and
+          // -0.192% whole fold at 1000 (warm ABBA, 0.172% null floor, no overlap between arms).
+          // The prs >= 360,000 row gate already excludes n = 400, the only length that loses.
+          // 448 is NOT here: it measures +8.43% / +5.40% at n = 800 / 1000, because RG=4 does
+          // not fit at that width (TILE 49,152 against 320's 40,960) so it caps at twelve
+          // warps per SM instead of sixteen. 512 is untested - our inputs are not featurised
+          // for OpenDDE - and stays out until it has a number.
+          if (!trOutChunk && Wd == C && (C == 256 || C == 320) && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
             gp.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, into(pair), { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
