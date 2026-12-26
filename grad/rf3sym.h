@@ -152,11 +152,25 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   // the transforms: the source's prediction onto each equivalent truth instance
   struct Xf { double mm[3], R[3][3], mf[3]; };
   std::vector<Xf> xf;
+  auto finite3 = [](const std::array<double, 3>& v) {
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+  };
+  auto finiteXf = [](const Xf& f) {
+    for (int q = 0; q < 3; ++q) {
+      if (!std::isfinite(f.mm[q]) || !std::isfinite(f.mf[q])) return false;
+      for (int c = 0; c < 3; ++c) if (!std::isfinite(f.R[q][c])) return false;
+    }
+    return true;
+  };
   for (int nn : byEnt[entOf[src]]) {
     std::vector<std::array<double, 3>> fixed, moving;
-    for (size_t p = 0; p < atomsOf[src].size(); ++p)
-      if (inCrop(src, p) && p < atomsOf[nn].size() && resolved(nn, p)) { fixed.push_back(X(src, p)); moving.push_back(T(nn, p)); }
-    if (fixed.size() > 3) { Xf f; rmsAlign(fixed, moving, f.mm, f.R, f.mf); xf.push_back(f); }
+    for (size_t p = 0; p < atomsOf[src].size(); ++p) {
+      if (!inCrop(src, p) || p >= atomsOf[nn].size() || !resolved(nn, p)) continue;
+      const auto xv = X(src, p), tv = T(nn, p);
+      if (!finite3(xv) || !finite3(tv)) continue;
+      fixed.push_back(xv); moving.push_back(tv);
+    }
+    if (fixed.size() > 3) { Xf f; rmsAlign(fixed, moving, f.mm, f.R, f.mf); if (finiteXf(f)) xf.push_back(f); }
   }
   if (xf.empty()) return;   // (nothing to align: the truth as it is)
   const double NaN = std::nan("");
@@ -187,9 +201,12 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   for (int i : toAssign) byEquiv[entOf[i]] += nmod[i];
   std::vector<int> order; for (auto& [e_, v] : byEquiv) order.push_back(e_);
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return byEquiv[a] < byEquiv[b]; });
-  double bestCost = 0; std::map<int, int> best;
+  bool haveBest = false;
+  int bestMatched = -1;
+  double bestCost = std::numeric_limits<double>::infinity();
+  std::map<int, int> best;
   for (int t = 0; t < nT; ++t) {
-    double cost = 0; std::map<int, int> asg;
+    double cost = 0; int matched = 0; std::map<int, int> asg;
     for (int e_ : order) {
       const auto& in = byEnt[e_];
       const int nI = (int)in.size();
@@ -208,6 +225,7 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
         size_t pn = 0; for (size_t u = 1; u < w.size(); ++u) if (w[u] < w[pn]) pn = u;
         if (w[pn] == unavailable) break;
         cost += w[pn] * nmod[in[k]];
+        ++matched;
         const int iNat = (int)(pn / nI), iPred = (int)(pn % nI);
         auto owner = std::find(source.begin(), source.end(), in[iNat]);
         std::swap(source[iPred], *owner);
@@ -216,7 +234,9 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
       }
       for (int b = 0; b < nI; ++b) if (nmod[in[b]] > 0) asg[in[b]] = source[b];
     }
-    if (t == 0 || cost < bestCost) { bestCost = cost; best = asg; }
+    if (!haveBest || matched > bestMatched || (matched == bestMatched && cost < bestCost)) {
+      haveBest = true; bestMatched = matched; bestCost = cost; best = asg;
+    }
   }
   // the relabelled truth over the crop
   std::fill(xt.begin(), xt.end(), 0.0); std::fill(gm.begin(), gm.end(), 0.0);
