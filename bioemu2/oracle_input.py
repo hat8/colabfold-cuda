@@ -10,6 +10,7 @@ LocalFold's tools/bioemu2-dump.js and oracle_input.mjs did before this replaced 
 import array
 import base64
 import json
+import math
 import os
 import sys
 
@@ -33,10 +34,24 @@ def js_float_of(c):
 
 
 def decode(entry):
-    a = array.array("i" if entry["dtype"] == "i32" else "f")
-    a.frombytes(base64.b64decode(entry["b64"]))
+    dtype = entry.get("dtype")
+    if dtype not in ("i32", "f32"):
+        raise ValueError(f"unsupported oracle array dtype: {dtype!r}")
+    raw = base64.b64decode(entry["b64"], validate=True)
+    a = array.array("i" if dtype == "i32" else "f")
+    if len(raw) % a.itemsize != 0:
+        raise ValueError(f"oracle payload length {len(raw)} is not a multiple of {a.itemsize}")
+    a.frombytes(raw)
     if sys.byteorder != "little":
         a.byteswap()
+    if "shape" in entry:
+        shape = entry["shape"]
+        if (not isinstance(shape, list)
+                or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape)):
+            raise ValueError(f"invalid oracle array shape: {shape!r}")
+        expected = math.prod(shape) if shape else 1
+        if len(a) != expected:
+            raise ValueError(f"oracle payload length {len(a)} does not match shape {shape!r} ({expected})")
     return a
 
 
@@ -48,31 +63,40 @@ def main():
         stages = json.load(f)["stages"]
     os.makedirs(out, exist_ok=True)
     lines, offset = [], 0
-    with open(os.path.join(out, "model.bin"), "wb") as fd:
-        for key, value in stages.items():
-            if key.startswith(("feats.", "smiles.")) or key == "atom_keys":
-                continue
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                lines.append(f"m o/{key} {js_number(value)}")
-                continue
-            if isinstance(value, dict) and "b64" in value:
-                data = decode(value)
-            elif isinstance(value, list):
-                data = array.array("f", value)
-            elif isinstance(value, str):   # (a string has a length too: the reference wrote its characters' Number())
-                data = array.array("f", [js_float_of(c) for c in value])
-            else:
-                continue
-            if data.typecode != "f":
-                data = array.array("f", data)
-            lines.append(f"t o/{key} {offset} {len(data)}")
-            if sys.byteorder != "little":
-                data.byteswap()
-            fd.write(data.tobytes())
-            offset += len(data)
-    with open(os.path.join(out, "model.idx.tmp"), "w") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(os.path.join(out, "model.idx.tmp"), os.path.join(out, "model.idx"))
+    bin_tmp = os.path.join(out, "model.bin.tmp")
+    idx_tmp = os.path.join(out, "model.idx.tmp")
+    try:
+        with open(bin_tmp, "wb") as fd:
+            for key, value in stages.items():
+                if key.startswith(("feats.", "smiles.")) or key == "atom_keys":
+                    continue
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    lines.append(f"m o/{key} {js_number(value)}")
+                    continue
+                if isinstance(value, dict) and "b64" in value:
+                    data = decode(value)
+                elif isinstance(value, list):
+                    data = array.array("f", value)
+                elif isinstance(value, str):   # (a string has a length too: the reference wrote its characters' Number())
+                    data = array.array("f", [js_float_of(c) for c in value])
+                else:
+                    continue
+                if data.typecode != "f":
+                    data = array.array("f", data)
+                lines.append(f"t o/{key} {offset} {len(data)}")
+                if sys.byteorder != "little":
+                    data.byteswap()
+                fd.write(data.tobytes())
+                offset += len(data)
+        with open(idx_tmp, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(bin_tmp, os.path.join(out, "model.bin"))
+        os.replace(idx_tmp, os.path.join(out, "model.idx"))
+    except BaseException:
+        for tmp_path in (bin_tmp, idx_tmp):
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        raise
     print(f"{len(lines)} oracle entries -> {out}")
 
 
