@@ -3675,7 +3675,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT.kvPack = kvPack;
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
-        const float q8s = LF_Q16_BYTES && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox() ? scale * LOG2E : 0.f;
+        const float q8s = LF_Q16_BYTES && (LF_Q16_BYTES_256 || !g256) && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox() ? scale * LOG2E : 0.f;
         if (g256) {
           const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
           made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
