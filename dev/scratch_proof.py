@@ -118,7 +118,14 @@ def cold(mode, run, name, inputs):
     return out, f"{time.time() - t:.1f} s"
 
 
-def served_run(mode, run, model, order, tag):
+def _read_text(path):
+    if not os.path.exists(path):
+        return ""
+    with open(path) as f:
+        return f.read()
+
+
+def served_run(mode, run, model, order, tag, startup_timeout=300):
     """One resident server (the gate's served arm's flags) folding `order` [(name, inputs)] back to back: their PDBs."""
     root = os.path.join(TMP, run, f"served-{tag}")
     shutil.rmtree(root, ignore_errors=True)
@@ -136,9 +143,12 @@ def served_run(mode, run, model, order, tag):
     proc = subprocess.Popen(server, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
     outs = []
     try:
-        while "serving" not in open(log.name).read():
+        deadline = time.monotonic() + startup_timeout
+        while "serving" not in _read_text(log.name):
             if proc.poll() is not None:
-                return None, "server exited: " + open(log.name).read()[-400:]
+                return None, "server exited: " + _read_text(log.name)[-400:]
+            if time.monotonic() > deadline:
+                return None, f"server did not start within {startup_timeout}s: " + _read_text(log.name)[-400:]
             time.sleep(0.05)
         for k, (name, inputs) in enumerate(order):
             _, fold = split(inputs)
@@ -150,11 +160,15 @@ def served_run(mode, run, model, order, tag):
             os.rename(job + ".tmp", job + ".job")
             while not os.path.exists(job + ".done"):
                 if proc.poll() is not None:
-                    return None, f"server died at {name} (#{k + 1}): " + open(log.name).read()[-400:]
+                    return None, f"server died at {name} (#{k + 1}): " + _read_text(log.name)[-400:]
                 time.sleep(0.01)
-            code = int(open(job + ".done").read())
+            raw_code = _read_text(job + ".done").strip()
+            try:
+                code = int(raw_code)
+            except ValueError:
+                return None, f"{name} (#{k + 1}): invalid exit status {raw_code!r}: " + _read_text(job + ".log")[-300:]
             if code or not os.path.exists(out):
-                return None, f"{name} (#{k + 1}) exit {code}: " + open(job + ".log").read()[-300:]
+                return None, f"{name} (#{k + 1}) exit {code}: " + _read_text(job + ".log")[-300:]
             outs.append((f"#{k + 1} {name}", out))
     finally:
         if proc.poll() is None:
@@ -165,6 +179,7 @@ def served_run(mode, run, model, order, tag):
                 proc.wait(60)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait()
         log.close()
     return outs, None
 

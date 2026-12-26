@@ -192,6 +192,59 @@ class ScratchProofTests(Files):
         self.assertEqual(status, 1)
         self.assertIn("DIFFERS (1 of 2 atoms)", out)
 
+    def test_served_run_times_out_and_reaps_killed_server(self):
+        m = self.subject()
+        m.split = lambda inputs: ([], [])
+        m.server_for = lambda model: ([], ["true", "{dir}"], ())
+
+        class HungProc:
+            def __init__(self):
+                self.rc = None
+                self.killed = False
+                self.waits = []
+            def poll(self):
+                return self.rc
+            def wait(self, timeout=None):
+                self.waits.append(timeout)
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired("server", timeout)
+                self.rc = -9
+                return -9
+            def kill(self):
+                self.killed = True
+
+        proc = HungProc()
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(subprocess, "run", return_value=ok), patch.object(subprocess, "Popen", return_value=proc):
+            outs, err = m.served_run("0", "0", "model_1_ptm", [("c1", [])], "t", startup_timeout=0.05)
+        self.assertIsNone(outs)
+        self.assertIn("did not start", err)
+        self.assertTrue(proc.killed)
+        self.assertEqual(proc.waits, [60, None])
+
+    def test_served_run_handles_corrupt_done_and_missing_log(self):
+        m = self.subject()
+        m.split = lambda inputs: ([], [])
+        m.server_for = lambda model: ([], ["true", "{dir}"], ())
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        for done_text, expected in (("", "invalid exit status"), ("1\n", "exit 1")):
+            with self.subTest(done_text=done_text):
+                def fake_popen(cmd, stdout=None, **kw):
+                    jobs = next(a.split("=", 1)[1] for a in cmd if a.startswith("--serve="))
+                    stdout.write("serving\n")
+                    stdout.flush()
+                    (Path(jobs) / "000.done").write_text(done_text)
+                    class DoneProc:
+                        def poll(self):
+                            return 0
+                        def wait(self, timeout=None):
+                            return 0
+                    return DoneProc()
+                with patch.object(subprocess, "run", return_value=ok), patch.object(subprocess, "Popen", side_effect=fake_popen):
+                    outs, err = m.served_run("0", "0", "model_1_ptm", [("c1", [])], "t", startup_timeout=1.0)
+                self.assertIsNone(outs)
+                self.assertIn(expected, err)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
