@@ -1651,7 +1651,7 @@ inline bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>& bl
     const std::string B = E + ".blocks." + std::to_string(b);
     int I = C * 2; bool up; upGatedTransition1(B, C, I, up);
     if (up || I < 32 || (I % 32) != 0 || !hasW(B + ".Transition2")) return false;
-    if (blocks[b].chained && !LF_ATOM80_CHAINED) return false;
+    if (blocks[b].chained && (!LF_ATOM80_CHAINED || !atom80::onAmpere())) return false;
   }
   return true;
 #else

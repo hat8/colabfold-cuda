@@ -8,7 +8,7 @@
 //   bit 1 (2, opt-in) : Attention OutProj (`mx8DiffGemmK`)
 //   bit 2 (4, opt-in) : Hybrid QKVg — keeps Q+K in exact FP16 (CUBLAS_COMPUTE_32F, mirroring Hopper AF3_QKV_HYB) and runs V+G on MXFP8
 // Active ONLY in `default` mode (fp8Tensor() && !allowApprox() && !DENOISER16 && ccOf() == 120), leaving --fp8 --approx,
-// --no-fp8, --no-fp8 --approx, --f32, and Chai-1 untouched, but for LF_DT_QKV12's f16 product below (cuBLAS's bytes).
+// --no-fp8, --no-fp8 --approx, --f32, and Chai-1 untouched, but for LF_DT_QKV12's and LF_DT_OUT12's f16 products below (cuBLAS's bytes).
 #pragma once
 #ifndef LF_MXFP8_DIFF_SM12
 #define LF_MXFP8_DIFF_SM12 1
@@ -61,6 +61,11 @@ bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, c
 // wt: ptc::kMajor's. takesQkv16 false: linear() takes the call.
 #ifndef LF_DT_QKV12
 #define LF_DT_QKV12 1        // 0: linear()
+#endif
+// ...and its output product, 768 -> 768: 705 to 1,056 rows in one wave of 96 x 128 tiles, 7 to 11% less than cuBLAS's (141 to 211 tokens,
+// five samples). Under those rows cuBLAS's smaller tiles are ahead. 0: cuBLAS's
+#ifndef LF_DT_OUT12
+#define LF_DT_OUT12 1
 #endif
 #if LF_DT_QKV12
 bool takesQkv16(int M, int N, int K);

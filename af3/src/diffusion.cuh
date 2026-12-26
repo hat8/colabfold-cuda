@@ -5079,6 +5079,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!oDone && !blk16 && !tok && !shardedQ && !anyUp &&
             mx8df2::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
 #endif
+#if LF_MXFP8_DIFF_SM12 && LF_DT_QKV12 && LF_DT_OUT12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if (!oDone && !tok && !blk16 && !ADA_RAW && mx8df12::runQkv16(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2")) oDone = true;
+#endif
         // (an RTX PRO 4000: the tile that fills one wave, glu80.cuh)
         if (!oDone && !tok && !blk16 && glu80::gemm12(at(o, Wd), grows, Wd, C, Wh(B + ".Transition2"), at(att, C), ADA_RAW ? 2.f : 1.f)) oDone = true;
       }

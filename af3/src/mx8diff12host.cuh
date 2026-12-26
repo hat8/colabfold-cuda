@@ -84,7 +84,7 @@ inline bool runQkv16(const half* x, half* y, size_t rows, int K, int N, const st
       lenW(wName) != (size_t)K * N || (!asked && capturingNow())) return false;
   if (!takesQkv16((int)rows, N, K)) return false;       // (a row count it leaves alone returns before ready(): not yet asked)
   asked = 1;
-  if (!roomFor((size_t)K * N * 2)) return false;      // (a second copy of the weight, 113 MB over the 24 blocks)
+  if (!roomFor((size_t)K * N * 2)) return false;      // (a second copy of the weight, 113 MB over the 24 blocks, and the output product's 28)
   return launchQkv16(x, ptc::kMajor(Wh(wName), K, N), y, (int)rows, N, K, STREAM);
 }
 #endif

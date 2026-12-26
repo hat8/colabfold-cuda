@@ -740,16 +740,28 @@ static int qkv16Cols(int M, int N, int K) {
   if (M > 2800) return waveCost(m * 12, 177) <= waveCost(m * 24, 100) ? 256 : 0;
   return waveCost(m * 16, 147) < own ? 192 : 0;
 }
+static bool out16(int M, int N, int K) { return LF_DT_OUT12 && N == 768 && K == 768 && M > 704 && M <= 1056 && sms70(); }
 bool takesQkv16(int M, int N, int K) {
-  if (!qkv16Cols(M, N, K)) return false;
+  if (!out16(M, N, K) && !qkv16Cols(M, N, K)) return false;
   static const bool ok = ready() &&
+#if LF_DT_OUT12
+      cudaFuncSetAttribute(mx8DiffGemmK<96, 128, 128, 2, 4, 3, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<96, 128, 128, 3>()) == cudaSuccess &&
+#endif
       cudaFuncSetAttribute(mx8DiffGemmK<128, 192, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 192, 128, 2>()) == cudaSuccess &&
       cudaFuncSetAttribute(mx8DiffGemmK<128, 256, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 256, 128, 2>()) == cudaSuccess;
   return ok;
 }
 bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, cudaStream_t stream) {
-  const int bn = qkv16Cols(M, N, K), tiles = bn ? (M + 127) / 128 * (N / bn) : 0;
   CUtensorMap tmA, tmB;
+#if LF_DT_OUT12
+  if (out16(M, N, K)) {
+    if (!encode2D(&tmA, x, 2 * K, M, 128u, 96u) || !encode2D(&tmB, wt, 2 * K, N, 128u, 128u)) return false;
+    mx8DiffGemmK<96, 128, 128, 2, 4, 3, 1, 4, true><<<(unsigned)((M + 95) / 96 * (N / 128)), 256, gemmSmem<96, 128, 128, 3>(), stream>>>(
+        tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
+    return true;
+  }
+#endif
+  const int bn = qkv16Cols(M, N, K), tiles = bn ? (M + 127) / 128 * (N / bn) : 0;
   if (!bn || !encode2D(&tmA, x, 2 * K, M, 128u, 128u) || !encode2D(&tmB, wt, 2 * K, N, 128u, (uint32_t)bn)) return false;
   if (bn == 192) mx8DiffGemmK<128, 192, 128, 2, 4, 2, 1, 4, true><<<(unsigned)tiles, 256, gemmSmem<128, 192, 128, 2>(), stream>>>(
       tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
