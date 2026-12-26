@@ -3822,14 +3822,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // Same substitution as #311, one level up. Spelling it this way means adding a width is
           // a change to the width list and nothing else.
           //
-          // NOTE for whoever adds one: tu_launchGoutwE8 already carries GOUTW_CASE(320, 320, 2, 1,
-          // true) and GOUTW_CASE(384, 384, 2, 1, true), but this gate admits only 256, so those two
-          // entries cannot be reached by any model today - Mol-1 arrives here at C = Wd = 320 and
-          // 448, OpenDDE at 384. That is a live dispatch entry with no caller, not a missing one.
-          // Measured before saying so: with 320 admitted, Mol-1 at n=1000 moves 1,600 of its 3,160
-          // nvjet_qqtst_160x128 calls into goutw90K<320> for 1140.43 ms against cuBLAS's 1131.05 ms
-          // on the same calls, +0.83%, and the whole fold is level (warm ABBA, +0.155%, inside
-          // Mol-1's 0.172% null floor). So 320 is not wired on here: it does not yet earn it.
           // 320 joins 256 on the measured result below, not on symmetry: with the shared weight
           // block it is -2.89% / -5.17% / -5.23% against cuBLAS at n = 600 / 800 / 1000 and
           // -0.192% whole fold at 1000 (warm ABBA, 0.172% null floor, no overlap between arms).
