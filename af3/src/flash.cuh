@@ -3396,8 +3396,12 @@ inline bool flashGridHalfOut8Ready() {
 #ifndef LF_TOK_WIDE12
 #define LF_TOK_WIDE12 1
 #endif
+#include "tokpack12.cuh"
 template <bool OUT8>
 bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#if LF_TOK_PACK12
+  if (tokpack12::use<OUT8>(n, stride, rows * heads)) { tokpack12::launch<OUT8>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return true; }
+#endif
 #if LF_TOK_WIDE12
   constexpr int bytes = 2 * faStage<48, 8, 48, false>();
   static_assert(2 * (bytes + 1024) <= 100 << 10, "two blocks an SM");
@@ -3453,6 +3457,15 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
                          (LF_FG2R48_L2_SM89 && LF_HACC_SM89 && haccAllowed() && cc == 89 && sms <= 128 &&
                           (LF_FG2R48_L2_SM12 == 1 || LF_FG2R48_L2_SM12 == 3)));
     fl90::PV_HACC_USED = true;
+#if LF_TOK_PACK12
+    static LF_TLS int pack = -1;      // (the packed form where it takes fewer waves: tokpack12.cuh; two blocks an SM, both)
+    if (cc == 120 && sms < 114 && pack < 0 && !capturingNow()) pack = fg2r48l2::readyPack();
+    const size_t pairs = rows * (size_t)heads, packed = fg2r48l2::packBlocks(n, pairs);
+    if (cc == 120 && sms < 114 && pack > 0 && (packed + 2 * sms - 1) / (2 * sms) < (blks + 2 * sms - 1) / (2 * sms)) {
+      fg2r48l2::launchPack<OT>(useA16, qkvg, bias, stride, out, n, heads, scale, qBias, rows, ovf, STREAM);
+      return true;
+    }
+#endif
     if constexpr (std::is_same_v<OT, uint8_t>)
       fg2r48l2::launchOut8(useA16, qkvg, bias, stride, out, n, heads, scale, qBias, rows, ovf, STREAM);
     else

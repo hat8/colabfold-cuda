@@ -89,14 +89,18 @@ __device__ __forceinline__ uint32_t kv48ByteOff(int row, int c8) {
 // zero-idle-lane coalesced epilogue, exact FP32 or 2x HMMA.F16 P*V w/ Sterbenz split & pvOvf guard).
 // NOTE: No __restrict__ on pointer arguments (KITE #8085172259 alias-safety discipline).
 // =================================================================================================
-template <class OT, bool A16>
+// PACK (sm_120 with fewer than 114 SMs): a block's four warps take the next four 32-query groups of the whole launch rather than of one
+// (head, sample) pair, tokpack12.cuh's packing: a block that crosses from one pair into the next stages the keys and values of both,
+// and the bias has one stage, refilled behind a barrier once the scores hold it. The same arithmetic, the same bytes.
+template <class OT, bool A16, bool PACK = false>
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
         int n, int heads, float scale, const float* qBias, size_t rowsTotal, unsigned* pvOvf) {
 #if FG2R48L2_DEV
+  if constexpr (PACK && __CUDA_ARCH__ != 1200) return;      // (launched on sm_120 only)
   constexpr int NT = WARPS * 32;
   constexpr bool OUT8 = std::is_same_v<OT, uint8_t>;
-  constexpr int KV_CHUNKS = BK * 6;
+  constexpr int KV_CHUNKS = (PACK ? 2 : 1) * BK * 6;
   constexpr int B_CHUNKS = BQ * 6;
   constexpr int KV_PER = (KV_CHUNKS + NT - 1) / NT;
   constexpr int B_PER = B_CHUNKS / NT;
@@ -107,13 +111,18 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   const int tid = (int)threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
 
-  const unsigned b = blockIdx.y, qt = blockIdx.x;
+  const unsigned T2 = (unsigned)(n + 31) >> 5, units = (unsigned)heads * (unsigned)rowsTotal;       // PACK: a pair's groups, the pairs,
+  const unsigned at = blockIdx.x * WARPS, u0 = at / T2, own = (at + warp) / T2;                     // the block's first pair, this warp's
+  const bool two = u0 + 1 < units && at + WARPS > (u0 + 1) * T2;
+  const unsigned b = PACK ? (own < units ? own : u0) : blockIdx.y, qt = blockIdx.x;
   const int h = (int)(b / (unsigned)rowsTotal);
   const size_t rl = (size_t)(b % (unsigned)rowsTotal);
 
   const size_t Wd = (size_t)heads * D, W4 = 4 * Wd;
   const half* base = qkvg + rl * (size_t)n * W4 + (size_t)h * D;
-  const int q0 = (int)qt * BQ;
+  const int q0 = PACK ? (int)((at + warp - own * T2) * 32) - warp * 32 + (own < units ? 0 : 1 << 28) : (int)qt * BQ;
+  constexpr uint32_t ST = PACK ? (uint32_t)(4 * KV_BYTES) : (uint32_t)STAGE;
+  const uint32_t kvSlot = PACK && b != u0 ? (uint32_t)(2 * KV_BYTES) : 0u;
   const half* biasHead = bias + (size_t)h * (size_t)n * (size_t)biasStride;
 
   // Precomputed running pointers (zero u/6 integer div or 64-bit mul inside tile loop)
@@ -122,6 +131,15 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   for (int k = 0; k < KV_PER; ++k) {
     const int u = k * NT + tid;
     const bool valid = u < KV_CHUNKS;
+    if constexpr (PACK) {
+      const int s = u >= BK * 6, v = u - s * BK * 6, jj = v / 6, c8 = v - jj * 6;
+      const bool ok = u < (two ? 2 : 1) * BK * 6;
+      const unsigned p = ok ? u0 + s : u0;
+      kvJ[k] = ok ? jj : (1 << 30);
+      kvOff[k] = ok ? s * 2 * (uint32_t)KV_BYTES + kv48ByteOff(jj, c8) : 0u;
+      kvCur[k] = qkvg + (p % (unsigned)rowsTotal) * (size_t)n * W4 + (p / (unsigned)rowsTotal) * D + (size_t)(ok ? jj : 0) * W4 + Wd + (ok ? c8 * 8 : 0);
+      continue;
+    }
     const int jj = valid ? (u / 6) : 0, c8 = valid ? (u - jj * 6) : 0;
     kvJ[k] = valid ? jj : (1 << 30);
     kvOff[k] = valid ? kv48ByteOff(jj, c8) : 0u;
@@ -130,7 +148,7 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   const half* bCur[B_PER]; uint32_t bOff[B_PER]; int bC[B_PER]; bool bRow[B_PER];
 #pragma unroll
   for (int k = 0; k < B_PER; ++k) {
-    const int u = k * NT + tid;
+    const int u = PACK ? warp * 192 + k * 32 + lane : k * NT + tid;
     const int qi = u / 6, c8 = u - qi * 6, i = q0 + qi;
     bRow[k] = i < n;
     bC[k] = c8 * 8;
@@ -138,13 +156,16 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
     bCur[k] = biasHead + (size_t)(bRow[k] ? i : 0) * (size_t)biasStride + c8 * 8;
   }
   const size_t kvStep = (size_t)BK * W4;
-  constexpr uint32_t B_ST_OFF = (uint32_t)(2 * KV_BYTES);
+  constexpr uint32_t B_ST_OFF = PACK ? 2 * ST : (uint32_t)(2 * KV_BYTES);      // (PACK: its one stage, from either stage's K: see bAt)
+  auto bAt = [&](uint32_t K) { return (PACK ? sb : K) + B_ST_OFF; };
 
-  auto issue = [&](int j0, int st) {
-    const uint32_t K = sb + (uint32_t)(st * STAGE);
+  auto issue = [&](int j0, int st, auto part) {      // part: 3 all, 1 K and V, 2 the bias
+    constexpr int PART = decltype(part)::value;
+    const uint32_t K = sb + (uint32_t)(st * ST);
     const uint32_t V = K + (uint32_t)KV_BYTES;
-    const uint32_t B = K + B_ST_OFF;
+    const uint32_t B = bAt(K);
     if (j0 + BK <= n) {
+      if constexpr (PART & 1) {
 #pragma unroll
       for (int k = 0; k < KV_PER; ++k) {
         if (kvJ[k] < (1 << 30)) {
@@ -153,14 +174,18 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
         }
         kvCur[k] += kvStep;
       }
+      }
+      if constexpr (PART & 2) {
 #pragma unroll
       for (int k = 0; k < B_PER; ++k) {
         cpAsync16(B + bOff[k], bRow[k] ? bCur[k] : biasHead, bRow[k]);
         bCur[k] += BK;
       }
       cpCommit();
+      }
       return;
     }
+    if constexpr (PART & 1) {
 #pragma unroll
     for (int k = 0; k < KV_PER; ++k) {
       if (kvJ[k] >= (1 << 30)) continue;
@@ -168,14 +193,18 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
       cpAsync16(K + kvOff[k], ok ? kvCur[k] : base, ok);
       cpAsync16(V + kvOff[k], (ok ? kvCur[k] : base) + Wd, ok);
     }
+    }
+    if constexpr (PART & 2) {
 #pragma unroll
     for (int k = 0; k < B_PER; ++k) {
       const bool ok = bRow[k] && (j0 + bC[k] < n);
       cpAsync16(B + bOff[k], ok ? bCur[k] : biasHead, ok);
     }
     cpCommit();
+    }
   };
-  issue(0, 0);
+  using All = std::integral_constant<int, 3>;
+  issue(0, 0, All{});
 
   const bool warpLive = q0 + warp * 16 * MT < n;
   uint32_t qa[MT][3][4];
@@ -214,13 +243,12 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   for (int tile = 0; tile < tiles; ++tile) {
     const int st = tile & 1;
     cpWait<0>(); __syncthreads();
-    if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1);
-    if (warpLive) {
-      const uint32_t K = sb + (uint32_t)(st * STAGE);
-      const uint32_t V = K + (uint32_t)KV_BYTES;
-      const uint32_t B = K + B_ST_OFF;
-
-      uint32_t sh[MT][6][2];
+    if (tile + 1 < tiles) {
+      if constexpr (PACK) issue((tile + 1) * BK, st ^ 1, std::integral_constant<int, 1>{});
+      else issue((tile + 1) * BK, st ^ 1, All{});
+    }
+    uint32_t sh[MT][6][2];
+    auto seed = [&](uint32_t B) {
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         const int qr = warp * 16 * MT + mt * 16 + bRowL;
@@ -232,6 +260,15 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
           sh[mt][nt + 1][0] = r4[2]; sh[mt][nt + 1][1] = r4[3];
         }
       }
+    };
+    if constexpr (PACK) {
+      if (warpLive) seed(bAt(0));
+      if (tile + 1 < tiles) { __syncthreads(); issue((tile + 1) * BK, st ^ 1, std::integral_constant<int, 2>{}); }
+    }
+    if (warpLive) {
+      const uint32_t K = sb + (uint32_t)(st * ST) + kvSlot;
+      const uint32_t V = K + (uint32_t)KV_BYTES;
+      if constexpr (!PACK) seed(bAt(K));
       if (tile == tiles - 1) {
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt)
@@ -486,6 +523,29 @@ bool ready(int cc) {
   }
   return true;
 }
+
+#if LF_TOK_PACK12
+bool readyPack() {
+  bool ok = true;
+  auto one = [&](auto* f) {
+    cudaFuncAttributes a{};
+    ok = ok && cudaFuncGetAttributes(&a, f) == cudaSuccess && a.ptxVersion >= 120 &&
+         cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PACK_SMEM) == cudaSuccess;
+  };
+  one(fg2r48K<uint8_t, false, true>); one(fg2r48K<uint8_t, true, true>); one(fg2r48K<half, false, true>); one(fg2r48K<half, true, true>);
+  if (!ok) (void)cudaGetLastError();
+  return ok;
+}
+template <class OT>
+void launchPack(bool useA16, const half* qkvg, const half* bias, int biasStride, OT* out, int n, int heads, float scale, const float* qBias,
+                size_t rows, unsigned* pvOvf, cudaStream_t stream) {
+  const unsigned grid = (unsigned)packBlocks(n, rows * (size_t)heads);
+  if (useA16) fg2r48K<OT, true, true><<<grid, 32 * WARPS, PACK_SMEM, stream>>>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf);
+  else fg2r48K<OT, false, true><<<grid, 32 * WARPS, PACK_SMEM, stream>>>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, pvOvf);
+}
+template void launchPack<uint8_t>(bool, const half*, const half*, int, uint8_t*, int, int, float, const float*, size_t, unsigned*, cudaStream_t);
+template void launchPack<half>(bool, const half*, const half*, int, half*, int, int, float, const float*, size_t, unsigned*, cudaStream_t);
+#endif
 
 template <class OT>
 static void launchImpl(bool useA16, const half* qkvg, const half* bias, int biasStride, OT* out,
