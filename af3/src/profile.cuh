@@ -21,6 +21,17 @@ inline CUptiResult (*disable)(CUpti_ActivityKind) = nullptr;
 inline CUptiResult (*flushAll)(uint32_t) = nullptr;
 inline std::map<std::string, std::pair<double, int>> byName;   // name -> (ns, calls)
 inline std::vector<std::pair<uint64_t, uint64_t>> intervals;
+// --profile-trace: one record a launch, kept only when the flag named a file, so
+// the default --profile carries no extra state and does no extra work.
+// Overloads share a short name, and so share a name pointer, as byName does.
+inline const char* tracePath = nullptr;
+struct Launch {
+  uint64_t start, end, graphNodeId;
+  const std::string* name;            // owned by byName, which outlives this vector
+  uint32_t stream, device, context, graphId;
+  int32_t gridX, blockX;
+};
+inline std::vector<Launch> launches;
 inline double summed = 0;
 inline size_t untimed = 0;
 inline CUptiResult (*getDropped)(CUcontext, uint32_t, size_t*) = nullptr;
@@ -40,7 +51,7 @@ inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_
   std::lock_guard<std::mutex> lock(records);
   // Demangle once per distinct symbol in this buffer. Own the keys since CUPTI
   // supplies the strings. Overloads can share a short name and hence a counter.
-  std::map<std::string, decltype(byName)::mapped_type*, std::less<>> counters;
+  std::map<std::string, decltype(byName)::value_type*, std::less<>> counters;
   CUpti_Activity* record = nullptr;
   CUptiResult status;
   while ((status = getNextRecord(buffer, validSize, &record)) == CUPTI_SUCCESS) {
@@ -49,8 +60,8 @@ inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_
       if (!on) continue;
       const std::string_view symbol(k->name);
       auto it = counters.find(symbol);
-      if (it == counters.end()) it = counters.emplace(symbol, &byName[shortName(k->name)]).first;
-      auto& e = *it->second;
+      if (it == counters.end()) it = counters.emplace(symbol, &*byName.try_emplace(shortName(k->name)).first).first;
+      auto& e = it->second->second;
       ++e.second;
       // CUPTI uses (0, 0) for an unavailable timestamp. Count the call without extending the span.
       const uint64_t start = k->start, end = k->end;
@@ -58,6 +69,9 @@ inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_
       const double ns = (double)(end - start);
       e.first += ns; summed += ns;
       intervals.emplace_back(start, end);
+      if (tracePath)
+        launches.push_back({start, end, k->graphNodeId, &it->second->first,
+                            k->streamId, k->deviceId, k->contextId, k->graphId, k->gridX, k->blockX});
     }
   }
   if (on && status != CUPTI_ERROR_MAX_LIMIT_REACHED) partial = true;
@@ -106,6 +120,7 @@ struct Window {
     }
     std::lock_guard<std::mutex> lock(records);
     byName.clear(); intervals.clear(); summed = 0; untimed = 0; partial = failed;
+    launches.clear();   // no cached name pointer outlives byName
     on = active = true;
   }
   void stop(int top = 25);
@@ -130,6 +145,30 @@ inline void Window::stop(int top) {
   if (getDropped && getDropped(nullptr, 0, &dropped) != CUPTI_SUCCESS) partial = true;
   if (partial) fprintf(stderr, "--profile: partial trace due to a CUPTI activity error\n");
   if (dropped) fprintf(stderr, "--profile: partial trace, CUPTI dropped %zu activity records\n", dropped);
+  if (tracePath) {
+    // A trace with holes would misstate what overlapped, so an incomplete one is refused
+    // rather than written: dropped records do not set partial, so both are checked.
+    if (partial || dropped) {
+      fprintf(stderr, "--profile-trace: no trace written, the recording is incomplete\n");
+    } else {
+      FILE* f = fopen(tracePath, "w");
+      if (!f) { fprintf(stderr, "--profile-trace: cannot write %s\n", tracePath); lfExit(1); }
+      std::sort(launches.begin(), launches.end(), [](const Launch& a, const Launch& b) {
+        return a.start != b.start ? a.start < b.start : a.end < b.end;
+      });
+      const uint64_t t0 = launches.empty() ? 0 : launches.front().start;
+      fprintf(f, "# launches %zu, untimed %zu, origin_ns %llu\n", launches.size(), untimed,
+              (unsigned long long)t0);
+      fprintf(f, "start_ns\tend_ns\tdur_ns\tdevice\tcontext\tstream\tgrid_x\tblock_x\tgraph\tgraph_node\tkernel\n");
+      for (const Launch& v : launches)
+        fprintf(f, "%llu\t%llu\t%llu\t%u\t%u\t%u\t%d\t%d\t%u\t%llu\t%s\n",
+                (unsigned long long)(v.start - t0), (unsigned long long)(v.end - t0),
+                (unsigned long long)(v.end - v.start), v.device, v.context, v.stream,
+                v.gridX, v.blockX, v.graphId, (unsigned long long)v.graphNodeId, v.name->c_str());
+      if (ferror(f) || fclose(f)) { fprintf(stderr, "--profile-trace: cannot write %s\n", tracePath); lfExit(1); }
+      fprintf(stderr, "--profile-trace: %zu launches written to %s\n", launches.size(), tracePath);
+    }
+  }
   std::vector<std::pair<std::string, std::pair<double, int>>> rows(byName.begin(), byName.end());
   std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.first > b.second.first; });
   // Records can arrive out of order. Count overlap once for busy time, once per kernel for the table.
