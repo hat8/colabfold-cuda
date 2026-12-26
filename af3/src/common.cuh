@@ -3474,9 +3474,18 @@ inline void gemm16Order(int m, int n, int (&want)[4]) {
   std::stable_sort(o, o + 4, [&](int a, int b) { return cost(a) < cost(b); });
   std::copy(o, o + 4, want);
 }
+// The wide pair attention's f16 input projection (C -> 4C) on an L40S, where another tile beats cuBLAS's: 20 (128 x 128) at 320 channels, 5 to
+// 12% less from 40,000 pairs up, and 24 (256 x 128) at 384 and 512 from 369,664, 5 to 15% less. 0: cuBLAS's. --define=LF_F16_WIDE89=0: off
+#ifndef LF_F16_WIDE89
+#define LF_F16_WIDE89 1
+#endif
+inline int f16Wide89(size_t rows, int in, int out) {
+  if (!LF_F16_WIDE89 || out != 4 * in || rows < 40000 || rows > INT_MAX || ccOf() != 89 || gemm16Sms() < 140) return 0;
+  return in == 320 ? 20 : (in == 384 || in == 512) && rows >= 369664 ? 24 : 0;
+}
 inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, int lda, const void* B, int ldb, void* Cm, int ldc,
                      int first, cudaDataType ty = CUDA_R_16F, float beta = 0.f) {
-  if (!LF_F16_LT || !(ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128))) return false;
+  if (!LF_F16_LT || !(ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128) || (!tb && first && f16Wide89(n, k, m) == first))) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int, int>, Plan> plans;
@@ -3584,6 +3593,9 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
     if (!transposed && beta == 0.f && LF_F16_LT && (ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && gemm16LtLinear(rows, in, out) &&
         gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out,
                  gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) ? 0 : gemm16First(out, (int)rows))) return;
+  if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
+    if (const int t89 = transposed || beta != 0.f ? 0 : f16Wide89(rows, in, out);
+        t89 && gemm16Lt(false, out, (int)rows, in, alpha, Wp, out, X, in, Y, out, t89)) return;
   if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<TY, __nv_bfloat16>)
     if (!transposed && bf16Lin24(rows, in, out) &&
         gemm16Lt(false, out, (int)rows, in, alpha, Wp, out, X, in, Y, out, 24, CUDA_R_16BF, beta)) return;
