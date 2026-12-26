@@ -120,14 +120,14 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // tiling. Below the cutoff keep the GEMM. The cutoff lives here rather than in pairtrack.cuh so
   // that changing it is a 5-second rebuild of this unit instead of a 29-minute rebuild of all 23.
   if (p.n < 256) return false;
-  auto go = [&](auto cc, auto ww, auto rr, auto ss, auto wr) {
+  auto go = [&](auto cc, auto ww, auto rr, auto ss, auto wr, auto wb) {
     constexpr int CV = decltype(cc)::value, WV = decltype(ww)::value;
-    constexpr int RGV = decltype(rr)::value, STGV = decltype(ss)::value;
+    constexpr int RGV = decltype(rr)::value, STGV = decltype(ss)::value, WBV = decltype(wb)::value;
     constexpr bool WRV = decltype(wr)::value;
-    using L = LayW<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV>;
+    using L = LayW<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV>;
     static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV>), a, (size_t)L::SMEM, "goutw90::goutw90K<e4m3>");
-    goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV>
+    lf_tu::setSmemOnce((goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV>), a, (size_t)L::SMEM, "goutw90::goutw90K<e4m3>");
+    goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV>
         <<<(unsigned)std::min((p.tiles + RGV - 1) / RGV, sms), L::NTHR, L::SMEM, stream>>>(p);
     return true;
   };
@@ -135,10 +135,11 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // count. The first wired build accepted only Wd == C and the kernel never fired, so cover the
   // plausible set; each shape's RG is solved from the LayW budget and validated in test_goutw90x.cu
   // before it ships. An unlisted width still returns false and keeps cuBLAS.
-  #define GOUTW_CASE(CC, WW, RGV, STGV, WRV) \
+  #define GOUTW_CASE_B(CC, WW, RGV, STGV, WRV, WBV) \
     if (C == (CC) && Wd == (WW)) return go(std::integral_constant<int, CC>{}, std::integral_constant<int, WW>{}, \
                                            std::integral_constant<int, RGV>{}, std::integral_constant<int, STGV>{}, \
-                                           std::integral_constant<bool, WRV>{});
+                                           std::integral_constant<bool, WRV>{}, std::integral_constant<int, WBV>{});
+  #define GOUTW_CASE(CC, WW, RGV, STGV, WRV) GOUTW_CASE_B(CC, WW, RGV, STGV, WRV, 0)
   GOUTW_CASE(128, 128, 3, 2, true)
   GOUTW_CASE(256, 256, 5, 1, true)
   GOUTW_CASE(256, 128, 5, 1, true)
@@ -153,7 +154,22 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // launches against <448> 175), and the 461 ms cuBLAS GEMM left after wiring 448 is this width.
   // 320 = 2*128 + 64 pads to 384 the same way 448 pads to 512 - the earlier "needs a 64-wide tail
   // block, real work" note predates the TMA padding result and was wrong. Resident at RG=2: 231,960 B.
-  GOUTW_CASE(320, 320, 2, 1, true)
+  // 320 takes the SHARED weight block, not the resident one. Resident is RG=2 - 231,960 B, 488
+  // bytes under the budget - and measures at best parity. One 128-column block shared by the CTA
+  // is 215,600 B, which fits RG=4: sixteen warps per SM instead of eight. Measured, Mol-1,
+  // --fp8 --approx, H100 SXM, 1,600 calls move at every length, profiles 1:1 launch matched:
+  //
+  //     n     cuBLAS      resident     shared
+  //   400     (never fires - prs 160,000 is below this gate's 360,000 rows)
+  //   600    405.89 ms       --       394.16 ms   -2.89%
+  //   800    720.39 ms       --       683.11 ms   -5.17%
+  //  1000   1131.05 ms   1139.52 ms   1071.89 ms  -5.23%  (resident +0.75%)
+  //
+  // So shared is negative at every length the row gate admits, and no extra length threshold is
+  // needed. Whole fold at n=1000, warm ABBA ctl/sh/sh/ctl, 3 folds an arm, fold 1 discarded:
+  // 14501.53 -> 14473.65, -0.192%, against a measured 0.172% null floor, with every treated fold
+  // faster than every control fold and within-arm spreads of 0.083% and 0.070%.
+  GOUTW_CASE_B(320, 320, 4, 1, false, 1)
   // 448 and 512 are OFF until the weight block is shared across warpgroups. Measured, paired
   // profiles with 1:1 launch matching, Mol-1, bench flags (175 calls at 448 in every arm):
   //   n=400   cuBLAS  26.64 ms -> goutw90  52.63 ms   +97.6%
@@ -183,6 +199,7 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // GOUTW_CASE(448, 448, 1, 1, false)
   // GOUTW_CASE(512, 512, 1, 1, false)
   #undef GOUTW_CASE
+  #undef GOUTW_CASE_B
   return false;
 }
 

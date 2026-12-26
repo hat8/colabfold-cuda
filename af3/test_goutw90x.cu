@@ -165,7 +165,7 @@ static int transposeConsistent(int n, int sms) {
 // E4M3 operands. Same exact-integer trick: {0,+-1} is exactly representable in e4m3 too, and the f32
 // accumulation of small integers is exact, so bit equality is still the right demand. The TMA boxes
 // differ: a 128-byte swizzle row is 128 e4m3 elements, not 64 f16 ones.
-template <int C, int WD, int RG, int STG, bool WRES = true>
+template <int C, int WD, int RG, int STG, bool WRES = true, int WBUF = 0>
 static int exactE8(int n, int sms, int tr) {
   const size_t rows = (size_t)n * n;
   uint64_t s = 4242 + C + tr; auto u = [&] { s = s * 6364136223846793005ull + 1442695040888963407ull; return (uint32_t)(s >> 33); };
@@ -180,7 +180,7 @@ static int exactE8(int n, int sms, int tr) {
   cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
   cudaMemcpy(ob, hob.data(), C * 4, cudaMemcpyHostToDevice);
   cudaMemcpy(pr, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice);
-  using L = goutw90::LayW<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES>;
+  using L = goutw90::LayW<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF>;
   goutw90::Params p{};
   p.mx = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x, {(uint64_t)WD, rows, 1}, {(uint64_t)WD, rows * WD}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pr, {(uint64_t)C, (uint64_t)n, (uint64_t)n}, {(uint64_t)C * 2, (uint64_t)n * C * 2},
@@ -188,8 +188,9 @@ static int exactE8(int n, int sms, int tr) {
   p.mw = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w, {(uint64_t)WD, (uint64_t)C, 1}, {(uint64_t)WD, (uint64_t)C * WD}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ob = ob; p.n = n; p.a0 = 0; p.tilesRow = (n + 63) / 64; p.tiles = n * p.tilesRow; p.tr = (bool)tr;
   static bool at = false;
-  lf_tu::setSmemOnce((goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES>), at, (size_t)L::SMEM, "goutw90K<e4m3>");
-  goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES><<<(unsigned)std::min((p.tiles + RG - 1) / RG, sms), L::NTHR, L::SMEM, cudaStreamPerThread>>>(p);
+  if (WBUF) printf("   [shared] C=%-4d Wd=%-4d RG=%d WBUF=%d  smem %7d  warps/SM %2d\n", C, WD, RG, WBUF, (int)L::SMEM, 4 * RG);
+  lf_tu::setSmemOnce((goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF>), at, (size_t)L::SMEM, "goutw90K<e4m3>");
+  goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF><<<(unsigned)std::min((p.tiles + RG - 1) / RG, sms), L::NTHR, L::SMEM, cudaStreamPerThread>>>(p);
   cudaStreamSynchronize(cudaStreamPerThread);
   if (cudaError_t e = cudaGetLastError()) { printf("e4m3 C=%-4d tr=%d CUDA %s\n", C, tr, cudaGetErrorString(e)); return 1; }
   std::vector<__nv_bfloat16> got(hp.size());
@@ -249,7 +250,23 @@ int main(int argc, char** argv) {
   // padding: the weight and gathered loads past 448 zero-fill, the stores past 448 are dropped,
   // and the top slab's dead k-steps are not emitted at all (LayW::KHALF). The reference here is
   // exact integer arithmetic over the REAL 448, so it fails if any of those three is wrong.
-  bad += exactE8<320, 320, 2, 1, true >(n, sms, 0);   // Mol-1's dominant width, padded to 384
+  bad += exactE8<320, 320, 2, 1, true >(n, sms, 0);
+
+  // SHARED weight block (WBUF=1): one 128-column block for the whole CTA instead of one per
+  // warpgroup. Same arithmetic and the same reference - only who holds the bytes changes - so a
+  // mismatch here is the lockstep column loop or the dry trailing warpgroup, not the math.
+  // Measured SMEM, which is also the point: 256/RG2 100,384  320/RG4 215,600  448/RG3 216,104.
+  printf("\n-- shared weight block (WBUF=1) --\n");
+  bad += exactE8<256, 256, 2, 1, false, 1>(n, sms, 0);
+  bad += exactE8<256, 256, 3, 1, false, 1>(n, sms, 0);
+  bad += exactE8<320, 320, 4, 1, false, 1>(n, sms, 0);   // 8 -> 16 warps/SM, the one that matters
+  bad += exactE8<384, 384, 4, 1, false, 1>(n, sms, 0);   // identical layout to 320
+  bad += exactE8<448, 448, 3, 1, false, 1>(n, sms, 0);   // no resident form exists at this width
+  bad += exactE8<512, 512, 3, 1, false, 1>(n, sms, 0);
+  // The dry trailing warpgroup: a tile count that does not divide across the warpgroups, so at
+  // least one runs with no rows of its own and must still arrive at every CTA-wide barrier.
+  bad += exactE8<320, 320, 4, 1, false, 1>(n + 64, sms, 0);
+  bad += exactE8<448, 448, 3, 1, false, 1>(n + 64, sms, 0);   // Mol-1's dominant width, padded to 384
   bad += exactE8<448, 448, 1, 1, false>(n, sms, 0);
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
