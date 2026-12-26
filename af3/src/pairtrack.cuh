@@ -1019,6 +1019,10 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8grid12host.cuh"
 #endif
+#include "mx8gout12.h"
+#if LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+#include "mx8gout12host.cuh"
+#endif
 
 #include "tricontract.cuh"
 #if LF_TRICONTRACT_H16_SM12
@@ -3872,8 +3876,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
             linearStrided<P16, P16>(g16, Wd, rows * Wd, reinterpret_cast<P16*>(pairRow(into(pair), r0, C)), C,
                                     (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
-          } else
+          } else {
+#if LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+            bool didMx8OutC = mx8go12::runContig(pre, g16,
+                                                 reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
+            if (!didMx8OutC)
+#endif
             linear<P16, P16>(g16, reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
+          }
           continue;
         }
       }
