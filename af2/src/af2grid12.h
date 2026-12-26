@@ -9,6 +9,10 @@
 #ifndef LF_AF2_GRID12
 #define LF_AF2_GRID12 1
 #endif
+// The queries as e4m3 too (sm_120, 8-bit mode). Off until AlphaFold 2 is scored with it; 0 keeps them f16, as a DGX Spark has them.
+#ifndef LF_AF2_GRID12_Q8
+#define LF_AF2_GRID12_Q8 0
+#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>

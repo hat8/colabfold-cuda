@@ -48,7 +48,7 @@ inline bool runIn(const std::string& key, bool f8, bool& usedQ8Out, const float*
   if (!w.wt) return false;
   const f8m::W* wb = bias ? &f8m::weight(key + "/feat2d", Wb, 128, 16) : nullptr;
   if (bias && (!wb || !wb->wt)) return false;
-  const bool q8 = f8 && gridQ8Built() && !lfmath::allowApprox();
+  const bool q8 = LF_AF2_GRID12_Q8 && f8 && gridQ8Built() && !lfmath::allowApprox();
   const float alpha = w.inv / f8m::XN_SCALE;
   launchIn(f8, q8, pair, lnS, lnO, w.wt, alpha, out, n, row0, nRows, tr,
            wb ? wb->wt : nullptr, wb ? (wb->inv / f8m::XN_SCALE) : 0.f,
