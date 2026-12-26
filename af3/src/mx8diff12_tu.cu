@@ -169,6 +169,10 @@ quantUpSwigluWK(const half* __restrict__ w1, uint8_t* __restrict__ w8, uint32_t*
 #endif
 }
 
+// The K loop of the 64-wide tiles goes 128 at a time, a scale's word: its four byte selectors are constants, and 28 to 38 registers fewer
+#ifndef LF_MX8_LOOP128
+#define LF_MX8_LOOP128 1     // 0: 64 at a time
+#endif
 template <int BM, int BN, int BK, int ST>
 constexpr size_t gemmSmem() { return (size_t)(8 * BK) + (size_t)ST * (BM + BN) * BK + 2 * ST * 8; }
 
@@ -251,7 +255,7 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     else                     return (uint32_t)(row * 64  + ((ch ^ ((row >> 1) & 3)) << 4));
   };
 
-  for (int kt = 0; kt < nk; ++kt) {
+  auto step = [&](int kt, bool upper) {      // (upper, BK 64: the second 64 of a scale's 128)
     const int s = kt % ST;
     if (tid == 0 && kt >= 1 && kt - 1 + ST < nk) {
       mb_wait(bars + 8 * (ST + (kt - 1) % ST), (uint32_t)(((kt - 1) / ST) & 1));
@@ -260,7 +264,6 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     __syncwarp();
     mb_wait(bars + 8 * s, (uint32_t)((kt / ST) & 1));
     const uint32_t aT = sbase + (uint32_t)(s * STG), bT = aT + A_BYTES;
-    const int bidBase = (BK == 64) ? ((kt & 1) * 2) : 0;
 
     uint32_t aReg[2][MT][4], bReg[2][NT][2];
 #pragma unroll
@@ -289,7 +292,7 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
 #pragma unroll
           for (int nt = 0; nt < NT; ++nt) mf16(af[mt][nt], aReg[cur][mt], bReg[cur][nt][0], bReg[cur][nt][1]);
       } else if constexpr (BK == 64) {
-        if (bidBase == 0) {
+        if (!upper) {
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
@@ -321,7 +324,7 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     fence_async_smem();
     __syncwarp();
     if (lane == 0) mb_arrive(bars + 8 * (ST + s));
-    const bool advanceSF = (BK == 128) || ((kt & 1) == 1);
+    const bool advanceSF = BK == 128 || upper;
     if constexpr (!F16) if (advanceSF) {
       const int nextKb = (BK == 128) ? (kt + 1) : ((kt >> 1) + 1);
       if (nextKb < nk128) {
@@ -332,7 +335,15 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
         if (nextKb + 1 < nk128) loadSF(nextKb + 1, sA_next, sB_next);
       }
     }
+  };
+#if LF_MX8_LOOP128
+  for (int kt = 0; kt < nk; kt += BK == 64 ? 2 : 1) {
+    step(kt, false);
+    if constexpr (BK == 64) step(kt + 1, true);
   }
+#else
+  for (int kt = 0; kt < nk; ++kt) step(kt, BK == 64 && (kt & 1));
+#endif
   uint32_t pk[MT][NT][2];
   bool bad = false;
 #pragma unroll
@@ -455,7 +466,7 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     else                     return (uint32_t)(row * 64  + ((ch ^ ((row >> 1) & 3)) << 4));
   };
 
-  for (int kt = 0; kt < nk; ++kt) {
+  auto step = [&](int kt, bool upper) {      // (upper, BK 64: the second 64 of a scale's 128)
     const int s = kt % ST;
     if (tid == 0 && kt >= 1 && kt - 1 + ST < nk) {
       mb_wait(bars + 8 * (ST + (kt - 1) % ST), (uint32_t)(((kt - 1) / ST) & 1));
@@ -464,7 +475,6 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     __syncwarp();
     mb_wait(bars + 8 * s, (uint32_t)((kt / ST) & 1));
     const uint32_t aT = sbase + (uint32_t)(s * STG), bT = aT + A_BYTES;
-    const int bidBase = (BK == 64) ? ((kt & 1) * 2) : 0;
 
     uint32_t aReg[2][MT][4], bReg[2][NT][2];
 #pragma unroll
@@ -488,7 +498,7 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
         for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[nxt][mt], aT + offA(mt, kk + 1));
       }
       if constexpr (BK == 64) {
-        if (bidBase == 0) {
+        if (!upper) {
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
@@ -520,7 +530,7 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     fence_async_smem();
     __syncwarp();
     if (lane == 0) mb_arrive(bars + 8 * (ST + s));
-    const bool advanceSF = (BK == 128) || ((kt & 1) == 1);
+    const bool advanceSF = BK == 128 || upper;
     if (advanceSF) {
       const int nextKb = (BK == 128) ? (kt + 1) : ((kt >> 1) + 1);
       if (nextKb < nk128) {
@@ -531,7 +541,15 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
         if (nextKb + 1 < nk128) loadSF(nextKb + 1, sA_next, sB_next);
       }
     }
+  };
+#if LF_MX8_LOOP128
+  for (int kt = 0; kt < nk; kt += BK == 64 ? 2 : 1) {
+    step(kt, false);
+    if constexpr (BK == 64) step(kt + 1, true);
   }
+#else
+  for (int kt = 0; kt < nk; ++kt) step(kt, BK == 64 && (kt & 1));
+#endif
 
   __syncthreads();
   uint8_t* ew = sg + warp * WM * EPITCH;
