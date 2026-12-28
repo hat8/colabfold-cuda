@@ -6998,7 +6998,7 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
     while (segEnd < n && isStdProt(segEnd) && (!asymId || asymId[segEnd] == chain)) ++segEnd;
     const int segLen = segEnd - i;
     int p = i, pEnd = segEnd;
-    if (keepEnds && segLen >= 4) {
+    if (keepEnds && segLen >= 2) {
       const int m = (int)h_m0.size();
       h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
       ++singles; ++p;
