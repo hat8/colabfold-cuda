@@ -1610,11 +1610,25 @@ def probe_specs(files, active, labels):
                 params = "__half const*, float const*, __half const*, int const*, float const*, unsigned long, __half const*, __half*, int, int, float, int, float, unsigned short const*"
             else:
                 code = kernel(get(files, n), k)
+                parameter = r"\w+"
+                if n == "tok90" and k == "tok90_5s2qK":
+                    parameter += r"|std::conditional_t\s*<\s*QG8\s*,\s*ParamsQg8\s*,\s*Params\s*>"
                 p = re.search(
-                    r"\b" + re.escape(k) + r"\s*\(\s*const\s+__grid_constant__\s+(\w+)\s+\w+\s*\)", code
+                    r"\b" + re.escape(k) + r"\s*\(\s*const\s+__grid_constant__\s+(" + parameter + r")\s+\w+\s*\)", code
                 )
                 require(p is not None, "Unsupported kernel arguments for " + k)
-                if n == "gout90":
+                if p[1].startswith("std::conditional_t"):
+                    # QG8 changes the by-value launch parameter, including for probes
+                    # that omit QG8 and rely on its default. Keep this tied to the known signature.
+                    fields = m[2].split(",")
+                    require(2 <= len(fields) <= 6 and (len(fields) < 6 or fields[5] in ("false", "true", "0", "1")),
+                            "Use two to six template arguments with a boolean QG8 for " + k)
+                    if len(fields) < 6:
+                        require(re.search(r"\bbool\s+QG8\s*=\s*false\s*>", code.split("{", 1)[0]),
+                                "Unknown default QG8 parameter for " + k)
+                    qg8 = len(fields) == 6 and fields[5] in ("true", "1")
+                    params = "const __grid_constant__ tk90::" + ("ParamsQg8" if qg8 else "Params")
+                elif n == "gout90":
                     pt = m[2].split(",")[0]
                     require(pt in ("gout90::ParamsT", "gout90::ParamsTE"), "First argument must be a projection tuple")
                     params = "const __grid_constant__ " + pt
