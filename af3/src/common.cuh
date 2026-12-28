@@ -3179,7 +3179,11 @@ inline std::map<std::string, CovSite>& covSites() {
     if (!h || fread(mg, 1, 8, h) != 8 || memcmp(mg, "AF3COV01", 8) || fread(&n, 4, 1, h) != 1 || n > 4096) bad();
     for (unsigned i = 0; i < n; ++i) {
       char id[17] = {}; unsigned K = 0; if (fread(id, 1, 16, h) != 16 || fread(&K, 4, 1, h) != 1 || K == 0 || K > 4096) bad();
-      CovSite& s = r[id]; s.K = (int)K; s.h.resize((size_t)K * (1 + COV_R)); if (fread(s.h.data(), 4, s.h.size(), h) != s.h.size()) bad();
+      auto [it, fresh] = r.try_emplace(id); if (!*id || !fresh) bad();
+      CovSite& s = it->second; s.K = (int)K; s.h.resize((size_t)K * (1 + COV_R)); if (fread(s.h.data(), 4, s.h.size(), h) != s.h.size()) bad();
+      // Validate finite D/L and non-negative diagonal variance D once at load time (D == 0 is safely zeroed by covRound).
+      for (float x : s.h) if (!std::isfinite(x)) bad();
+      for (unsigned k = 0; k < K; ++k) if (s.h[k] < 0.f) bad();
     }
     fclose(h); fprintf(stderr, "covariance-aware weight codes: %u sites from %s\n", n, f); return r;
   }();
