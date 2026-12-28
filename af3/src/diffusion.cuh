@@ -835,6 +835,8 @@ struct TomaBiasPack24 {
   const half* src[24];
   half* dst[24];
 };
+// Select mean/shifted-mean pooling at launch time so default bmode=1 keeps its original arithmetic.
+template <int BMODE>
 __global__ void __launch_bounds__(256)
 tomaPoolBias24K(TomaBiasPack24 bp, const int* __restrict__ m0, const int* __restrict__ m1,
                 int n, int srcStride, int nm, int dstStride, int bmode) {
@@ -852,6 +854,13 @@ tomaPoolBias24K(TomaBiasPack24 bp, const int* __restrict__ m0, const int* __rest
       const float b0 = __half2float(row[j0]);
       if (j1 < 0) return b0;
       if (j1 > j0 + 1) {      // (AF3_TOMA_GROUP > 2: tokens j0 .. j1, all of them)
+        if constexpr (BMODE == 0 || BMODE == 2) {
+          float sum = b0;
+          for (int q = j0 + 1; q <= j1; ++q) sum += __half2float(row[q]);
+          const float k = (float)(j1 - j0 + 1);
+          const float avg = sum / k;
+          return (BMODE == 2) ? (avg + log2f(k)) : avg;
+        }
         float a = b0;
         for (int q = j0 + 1; q <= j1; ++q) {
           const float v = __half2float(row[q]), hi = fmaxf(a, v), lo = fminf(a, v);
@@ -7370,8 +7379,16 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
     const int nb = std::min(24, tc.nblocks - b0);
     TomaBiasPack24 bp{};
     for (int k = 0; k < nb; ++k) { bp.src[k] = tc.biasHalf[b0 + k]; bp.dst[k] = tp.biasHalf[b0 + k]; }
-    tomaPoolBias24K<<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
-        bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+    // Keep template BMODE matched with runtime bmode (pairs branch on bmode, groups > 2 on BMODE).
+    if (bmode == 0)
+      tomaPoolBias24K<0><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+    else if (bmode == 2)
+      tomaPoolBias24K<2><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+    else
+      tomaPoolBias24K<1><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
   }
 
   // Optional packed 8-bit bias plane for merged token count nm (reuses tok90 SW64 path at nm >= 385)
