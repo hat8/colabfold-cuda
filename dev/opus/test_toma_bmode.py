@@ -278,6 +278,30 @@ int main(int argc, char** argv) {
   if (test == "nonuniform3") return run({1, 3}, 1, 0, false);
   if (test == "nonuniform4") return run({1, 4}, 1, 0, false);
   if (test == "mode2_4") return run({1, 4}, 1, 2, false);
+  if (test == "skew00010") {
+    // Explicit skewed finite row [0, 0, 0, 10] distinguishing mode 0 (2.5),
+    // mode 2 (4.5), and mode 1 (10 + log2(1 + 3*2^-10) -> 10.0078125 in half).
+    const int n = 5, nm = 2, src_stride = 5, dst_stride = 4;
+    int m0[2] = {0, 1}, m1[2] = {-1, 4};
+    half src[5] = {0.f, 0.f, 0.f, 0.f, 10.f};
+    const double want[3] = {2.5, 10.0 + std::log2(1.0 + 3.0 * std::exp2(-10.0)), 4.5};
+    for (int mode : {0, 1, 2}) {
+      half dst[4] = {12345.f, 12345.f, 12345.f, 12345.f};
+      TomaBiasPack24 bp{}; bp.src[0] = src; bp.dst[0] = dst;
+      const Kernel kernel = selected(mode);
+      blockDim.x = 256; blockIdx = {0, 0, 0};
+      for (int t = 0; t < 256; ++t) {
+        threadIdx.x = t;
+        kernel(bp, m0, m1, n, src_stride, nm, dst_stride, mode);
+      }
+      if (std::abs(static_cast<double>(dst[1]) - want[mode]) > 2.e-6 * (1. + want[mode])) {
+        std::fprintf(stderr, "skew00010 mode=%d: got %.9g, expected %.9g\n",
+                     mode, dst[1], want[mode]);
+        return 1;
+      }
+    }
+    return 0;
+  }
   const std::vector<int> mixed = {1, 2, 3, 4, 5, 6, 7, 8, 1, 4};
   if (test == "means" || test == "lse" || test == "shifted") {
     const int mode = test == "means" ? 0 : (test == "shifted" ? 2 : 1);
@@ -312,7 +336,7 @@ class TomaBmode(unittest.TestCase):
         cls.production = extract_kernel(cls.source)
         cls.base_source = source_at(BASELINE, allow_missing=True)
         cls.baseline = extract_kernel(cls.base_source) if cls.base_source is not None else None
-        cls.work = tempfile.TemporaryDirectory(prefix=".toma-bmode-", dir=ROOT)
+        cls.work = tempfile.TemporaryDirectory(prefix=".toma-bmode-", dir=ROOT, ignore_cleanup_errors=True)
         cls.addClassCleanup(cls.work.cleanup)
         work = Path(cls.work.name)
         cls.binary = work / "test"
@@ -361,6 +385,9 @@ class TomaBmode(unittest.TestCase):
     def test_shifted_mean_all_group_sizes(self):
         self.run_case("mode2_4")
         self.run_case("shifted")
+
+    def test_skewed_row_distinguishes_all_three_modes(self):
+        self.run_case("skew00010")
 
     def test_nonfinite_mean_and_shifted_modes(self):
         self.run_case("nonfinite")
