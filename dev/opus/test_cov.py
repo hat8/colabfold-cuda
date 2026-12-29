@@ -60,7 +60,7 @@ def main():
     )
     if args.build_dir is not None:
         return run_in(args.build_dir, src, args.emit_only)
-    with tempfile.TemporaryDirectory(prefix=".cov-test-", dir=Path.cwd()) as tmp:
+    with tempfile.TemporaryDirectory(prefix=".cov-test-", dir=Path.cwd(), ignore_cleanup_errors=True) as tmp:
         return run_in(Path(tmp), src, False)
 
 

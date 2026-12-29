@@ -3175,15 +3175,16 @@ inline std::map<std::string, CovSite>& covSites() {
   static std::map<std::string, CovSite> m = [] {
     std::map<std::string, CovSite> r; const char* f = getenv("AF3_COV"); if (!f || !*f) return r;
     FILE* h = fopen(f, "rb"); char mg[8]; unsigned n = 0;
-    auto bad = [&] { fprintf(stderr, "AF3_COV: %s is no statistics file\n", f); exit(1); };
-    if (!h || fread(mg, 1, 8, h) != 8 || memcmp(mg, "AF3COV01", 8) || fread(&n, 4, 1, h) != 1 || n > 4096) bad();
+    auto bad = [&](const char* why) { fprintf(stderr, "AF3_COV: %s: %s\n", f, why); exit(1); };
+    if (!h || fread(mg, 1, 8, h) != 8 || memcmp(mg, "AF3COV01", 8) || fread(&n, 4, 1, h) != 1 || n > 4096) bad("not a valid statistics file");
     for (unsigned i = 0; i < n; ++i) {
-      char id[17] = {}; unsigned K = 0; if (fread(id, 1, 16, h) != 16 || fread(&K, 4, 1, h) != 1 || K == 0 || K > 4096) bad();
-      auto [it, fresh] = r.try_emplace(id); if (!*id || !fresh) bad();
-      CovSite& s = it->second; s.K = (int)K; s.h.resize((size_t)K * (1 + COV_R)); if (fread(s.h.data(), 4, s.h.size(), h) != s.h.size()) bad();
+      char id[17] = {}; unsigned K = 0; if (fread(id, 1, 16, h) != 16 || fread(&K, 4, 1, h) != 1 || K == 0 || K > 4096) bad("truncated record or invalid K");
+      if (!*id) bad("empty site id");
+      auto [it, fresh] = r.try_emplace(id); if (!fresh) bad("duplicate site id");
+      CovSite& s = it->second; s.K = (int)K; s.h.resize((size_t)K * (1 + COV_R)); if (fread(s.h.data(), 4, s.h.size(), h) != s.h.size()) bad("truncated D/L payload");
       // Validate finite D/L and non-negative diagonal variance D once at load time (D == 0 is safely zeroed by covRound).
-      for (float x : s.h) if (!std::isfinite(x)) bad();
-      for (unsigned k = 0; k < K; ++k) if (s.h[k] < 0.f) bad();
+      for (float x : s.h) if (!std::isfinite(x)) bad("non-finite D or L");
+      for (unsigned k = 0; k < K; ++k) if (s.h[k] < 0.f) bad("negative diagonal variance D");
     }
     fclose(h); fprintf(stderr, "covariance-aware weight codes: %u sites from %s\n", n, f); return r;
   }();
